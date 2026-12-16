@@ -29,6 +29,8 @@ for raw in open(sys.argv[1], errors="replace"):
     if re.fullmatch(r"(?:Summary: )?\d+ tests?, \d+ errors?, \d+ failures?, \d+ skipped"
                     r"|Ran \d+ tests? in [0-9.]+s", line):
         print(line)
+    if re.fullmatch(r"Image before calibration: [01], calibration before next image: 1", line):
+        print("Running order comparison -", line)
     if re.fullmatch(r"max_fps=[0-9]+, debug_fps=[0-9]+, measured [0-9.]+ and [0-9.]+ Hz", line):
         print(line)
     if not failure:
@@ -142,6 +144,7 @@ PY
     tests=src/clover_bringup/tests
     ROS_DOMAIN_ID=99 stage "Isolated private names" python3 -B src/clover_compat/tests/check_private_names.py
     ROS_DOMAIN_ID=97 stage "Isolated live detector rates" python3 -B "$tests/check_aruco_fps.py"
+    ROS_DOMAIN_ID=102 stage "Transfer detector callback order" python3 -B /ci/check_fps.py --observe-order
     ROS_DOMAIN_ID=98 stage "Isolated camera" python3 -B "$tests/check_camera.py"
     ROS_DOMAIN_ID=82 stage "Isolated RC2 graph" python3 -B "$tests/check_graph.py"
     ROS_DOMAIN_ID=83 stage "Isolated RC2 covariance" python3 -B "$tests/check_graph.py" --pose-cov
@@ -200,6 +203,7 @@ PY
         reproduce 'AssertionError: Background telemetry blocked the registration response' \
         python3 -B -m unittest discover -s /src/ws/src/clover_show/tests \
         -p test_telemetry_transport.py -k test_registration_during_background_sample
+    ROS_DOMAIN_ID=103 stage "Stock detector callback order" python3 -B /ci/check_fps.py --observe-order
     ROS_DOMAIN_ID=66 reproduce 'Lost first image before matching CameraInfo' python3 -B /ci/check_fps.py
     ROS_DOMAIN_ID=67 reproduce 'cadence mismatch at 30 Hz' python3 -B /src/ws/src/clover_bringup/tests/check_aruco_fps.py
     ROS_DOMAIN_ID=68 reproduce 'Published a contradictory map frame' python3 -B /ci/check_geometry.py
@@ -251,6 +255,7 @@ ROS_DOMAIN_ID=61 stage "MAVROS loopback" python3 -B "$tests/check_graph.py" --ma
 ROS_DOMAIN_ID=62 stage "OFFBOARD and Show" python3 -B "$tests/check_offboard.py" || failed=1
 ROS_DOMAIN_ID=63 stage "vision clock" python3 -B "$tests/check_vision_clock.py" || failed=1
 ROS_DOMAIN_ID=71 stage "detector cadence and first frame" python3 -B /ci/check_fps.py || failed=1
+ROS_DOMAIN_ID=104 stage "Experimental detector callback order" python3 -B /ci/check_fps.py --observe-order || failed=1
 ROS_DOMAIN_ID=72 stage "map consistency and recovery" python3 -B /ci/check_geometry.py || failed=1
 ROS_DOMAIN_ID=74 stage "corner depth after tilt correction" python3 -B /ci/check_geometry.py --tilt-only || failed=1
 ROS_DOMAIN_ID=75 stage "capture-time IMU and reset" python3 -B /ci/check_geometry.py --imu-only || failed=1

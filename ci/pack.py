@@ -26,6 +26,7 @@ DEPS = (
     "ros-jazzy-rclcpp", "ros-jazzy-rclcpp-components", "ros-jazzy-rclpy",
     "ros-jazzy-cv-bridge", "ros-jazzy-image-geometry", "ros-jazzy-mavros", "ros-jazzy-mavros-msgs",
     "ros-jazzy-cyclonedds", "ros-jazzy-rmw-cyclonedds-cpp", "python3-deprecated", "python3-wrapt",
+    "python3-opencv", "python3-numpy",
 )
 CAMERA_MODULES = {
     "image_geometry": "ros-jazzy-image-geometry",
@@ -58,6 +59,7 @@ def identity():
     )
     dependencies = dict(line.split() for line in versions.splitlines())
     require(set(dependencies) == set(DEPS), "Missing binary dependency")
+    require(dependencies["ros-jazzy-image-geometry"].startswith("4.1.0-"), "Review camera license version")
     return {
         "sha": env["GITHUB_SHA"], "repository": env["GITHUB_REPOSITORY"],
         "run_id": int(env["GITHUB_RUN_ID"]), "run_attempt": int(env["GITHUB_RUN_ATTEMPT"]),

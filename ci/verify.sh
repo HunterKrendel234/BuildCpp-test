@@ -55,7 +55,13 @@ from cv_bridge import CvBridge
 from image_geometry import PinholeCameraModel
 CvBridge()
 PinholeCameraModel()
-for mod in (rospy, clever.srv, clover.srv, image_geometry, deprecated, wrapt):
+modules = [rospy, clever.srv, clover.srv, image_geometry, deprecated, wrapt]
+if any(Path(wrapt.__file__).parent.glob("_wrappers*.so")):
+    import wrapt._wrappers
+    modules.append(wrapt._wrappers)
+if str(wrapt.ObjectProxy("camera")) != "camera":
+    raise RuntimeError("Python proxy check failed")
+for mod in modules:
     if not Path(mod.__file__).resolve().is_relative_to(root / "clover_compat"):
         raise RuntimeError("Compatibility module loaded from the wrong prefix")
 if clever.srv.GetTelemetry is not clover.srv.GetTelemetry:
@@ -118,3 +124,5 @@ finally:
     rclpy.try_shutdown()
 print("Verified relocated ARM64 binaries, ament prefixes, Python, typesupport and five ROS components.")
 PY
+PYTHONPATH="/checks:$PYTHONPATH" python3 -B -m unittest \
+    test_legacy_names.LegacyNameTests.test_camera_imports_and_projection

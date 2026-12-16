@@ -48,6 +48,28 @@ def check_fps(node):
     image.header.frame_id = "synthetic_camera"
     info = CameraInfo(width=image.width, height=image.height)
     info.header.frame_id = image.header.frame_id
+    if "--observe-order" in sys.argv:
+        # Characterize both builds separately. Keep the unmodified end-to-end
+        # camera test and the strict first-frame regression in the full suite.
+        spin_for(node, 0.15)
+        image.header.stamp = node.get_clock().now().to_msg()
+        first = stamp(image)
+        images.publish(image)
+        spin_for(node, 0.02)
+        assert not attempts, "Unexpected detection before calibration"
+        info.header.stamp = image.header.stamp
+        calibration.publish(info)
+        spin_for(node, 0.2)
+        assert attempts in ([], [first]), "Unexpected delayed detection header"
+        count = len(attempts)
+        image.header.stamp = node.get_clock().now().to_msg()
+        info.header.stamp = image.header.stamp
+        calibration.publish(info)
+        spin_for(node, 0.05)
+        images.publish(image)
+        spin_until(node, lambda: attempts[count:] == [stamp(image)], "Missing calibrated second frame")
+        print(f"Image before calibration: {count}, calibration before next image: 1")
+        return
     if "--disable-pending" in sys.argv or "--repeat-image" in sys.argv:
         image.header.stamp = node.get_clock().now().to_msg()
         initial = stamp(image)

@@ -23,7 +23,9 @@ case "$1" in
     "${run[@]}" -v "$src:/src" -v "$out:/out" -w /src "$image" bash /ci/test.sh 2>&1 | filter_output
     ;;
   verify)
-    "${run[@]}" -v "$out:/out:ro" "$image" bash /ci/verify.sh 2>&1 | filter_output
+    "${run[@]}" -v "$out:/out:ro" \
+      -v "$PWD/ws/src/clover_compat/tests/test_legacy_names.py:/checks/test_legacy_names.py:ro" \
+      "$image" bash /ci/verify.sh 2>&1 | filter_output
     ;;
   *) exit 2 ;;
 esac
