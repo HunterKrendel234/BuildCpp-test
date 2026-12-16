@@ -1,0 +1,104 @@
+name: RC2 ARM64 bench
+on:
+  push:
+    branches: ['bench/rc2-0bea67c-7e2a']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: >-
+      github.repository == 'HunterKrendel234/BuildCpp-test' &&
+      github.repository_id == '1498815931' &&
+      github.event.repository.private == false &&
+      github.event.repository.fork == false &&
+      github.event_name == 'push' && github.actor_id == '122013461' &&
+      github.ref == 'refs/heads/bench/rc2-0bea67c-7e2a'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    outputs:
+      publish: ${{ steps.gate.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Fetch pinned public RC2 source and check the host
+        run: bash ci/source.sh
+      - name: Prepare Jazzy with the RC2 Cyclone DDS backport
+        run: bash ci/containers.sh prepare
+      - name: Build Release and exercise ROS on loopback only
+        run: bash ci/containers.sh test
+      - name: Relocate and load in a fresh container
+        run: bash ci/containers.sh verify
+      - name: Allow a prerelease only for a tested update
+        id: gate
+        run: |
+          if [[ -f ci/check_fps.py && -f ws/src/aruco_pose/src/aruco_components.cpp &&
+                -f ws/src/clover_peripherals/clover_peripherals/selfcheck.py ]]; then
+            echo "publish=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.gate.outputs.publish == 'yes'
+        with:
+          name: rc2-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+          if-no-files-found: error
+          compression-level: 0
+
+  prerelease:
+    needs: test
+    if: >-
+      needs.test.result == 'success' && needs.test.outputs.publish == 'yes' &&
+      github.event_name == 'push' && github.repository == 'HunterKrendel234/BuildCpp-test' &&
+      github.repository_id == '1498815931' && github.actor_id == '122013461' &&
+      github.event.repository.fork == false && github.event.repository.private == false &&
+      github.ref == 'refs/heads/bench/rc2-0bea67c-7e2a'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 8
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: rc2-${{ github.sha }}-${{ github.run_attempt }}
+          path: out
+      - name: Check identity and asset digests
+        working-directory: out
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path('.')
+          assets = {'clover-rc2-arm64.tar.gz', 'manifest.json', 'TESTS.md', 'ROLLBACK.md'}
+          assert {p.name for p in root.iterdir()} == assets | {'SHA256SUMS'}
+          assert all(p.is_file() and not p.is_symlink() for p in root.iterdir())
+          expected = {hashlib.sha256((root / p).read_bytes()).hexdigest() + '  ' + p for p in assets}
+          assert set((root / 'SHA256SUMS').read_text().splitlines()) == expected
+          m = json.loads((root / 'manifest.json').read_text())
+          assert m['repository'] == os.environ['GITHUB_REPOSITORY'] and m['architecture'] == 'arm64'
+          assert m['sha'] == os.environ['GITHUB_SHA']
+          assert str(m['run_id']) == os.environ['GITHUB_RUN_ID']
+          assert str(m['run_attempt']) == os.environ['GITHUB_RUN_ATTEMPT']
+          assert m['archive_sha256'] == hashlib.sha256((root / 'clover-rc2-arm64.tar.gz').read_bytes()).hexdigest()
+          PY
+      - name: Publish the verified branch commit
+        working-directory: out
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=HunterKrendel234/BuildCpp-test
+          tag="bench-rc2-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          test "$(gh api "repos/$repo" --jq '[.id,.full_name,.private,.fork] | @tsv')" = "$(printf '1498815931\t%s\tfalse\tfalse' "$repo")"
+          test "$(gh api "repos/$repo/git/ref/heads/$GITHUB_REF_NAME" --jq .object.sha)" = "$GITHUB_SHA"
+          gh release create "$tag" --repo "$repo" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "CloverOS RC2 ARM64 bench ${GITHUB_SHA:0:12}" \
+            --notes "Isolated ROS 2 Jazzy tests only. No flight or hardware validation. See TESTS.md and ROLLBACK.md." \
+            clover-rc2-arm64.tar.gz SHA256SUMS manifest.json TESTS.md ROLLBACK.md
+          test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA"
