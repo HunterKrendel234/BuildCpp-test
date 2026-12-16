@@ -1,6 +1,7 @@
-"""Reject a conflicting map ID without losing adjacent valid observations."""
+"""Exercise conflicting IDs and post-alignment depth on an isolated synthetic map."""
 
 from contextlib import ExitStack
+import math
 from pathlib import Path
 import socket
 import sys
@@ -8,12 +9,13 @@ from tempfile import TemporaryDirectory
 
 from clover_msgs.msg import Marker, MarkerArray
 import cv2
-from geometry_msgs.msg import PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 import numpy as np
 import rclpy
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo
 from tf2_msgs.msg import TFMessage
+from tf2_ros import StaticTransformBroadcaster
 
 sys.path.insert(0, "/src/ws/src/clover_bringup/tests")
 from check_graph import component_container, spin_for, spin_until
@@ -21,6 +23,7 @@ from check_graph import component_container, spin_for, spin_until
 
 CAMERA = "synthetic_optical"
 BOARD = "synthetic_board"
+VERTICAL = "synthetic_vertical"
 K = np.array([[640., 0., 320.], [0., 640., 240.], [0., 0., 1.]])
 D = np.zeros(5)
 HEIGHT, SIDE = 2., 0.25
@@ -56,7 +59,69 @@ def check_fixture():
     assert max(errors) > 20, "Expected gross mismatch on at least one 80-pixel square"
 
 
-def check_geometry(node):
+def check_tilt(node, info, send, poses, transforms):
+    # PnP returns Rx(pi). Relative to it, Ry(pi/4) Rx(-pi/4) has zero yaw,
+    # so the known vertical determines the complete corrected orientation.
+    r = math.sqrt(0.5)
+    rotation = np.array([[r, -0.5, 0.5], [0., -r, -r], [r, 0.5, -0.5]])
+    vertical = TransformStamped()
+    vertical.header.frame_id = CAMERA
+    vertical.child_frame_id = VERTICAL
+    q = vertical.transform.rotation
+    q.x, q.y, q.z, q.w = (1 + r) / 2, (r - 1) / 2, r / 2, r / 2
+    broadcaster = StaticTransformBroadcaster(node)
+    spin_until(node, lambda: node.count_subscribers("/tf_static"), "Missing static TF listener")
+    broadcaster.sendTransform(vertical)
+    spin_for(node, 0.2)
+    intrinsics = K.copy()
+    intrinsics[0, 0] = intrinsics[1, 1] = 192.
+    info.k = intrinsics.ravel().tolist()
+
+    def frame(seq, ids, depth, bad):
+        points = np.vstack([corners(i) for i in ids])
+        center = points.mean(axis=0)
+        centered = points - center
+        image = (centered[:, :2] * [192 / depth, -192 / depth] + intrinsics[:2, 2]).astype(np.float32)
+        assert np.all(image > 0) and np.all(image < [info.width, info.height])
+        ok, rv, tv = cv2.solvePnP(centered, image, intrinsics, D, flags=cv2.SOLVEPNP_ITERATIVE)
+        assert ok
+        np.testing.assert_allclose(cv2.Rodrigues(rv)[0], np.diag([1., -1., -1.]), atol=1e-5)
+        np.testing.assert_allclose(tv.ravel(), [0., 0., depth], atol=1e-5)
+        # All marker centers remain in front. Only one observed corner crosses
+        # the camera plane in each bad frame, and only after tilt correction.
+        z = depth + centered @ rotation[2]
+        assert np.all(z.reshape(-1, 4).mean(axis=1) > 0)
+        assert np.count_nonzero(z <= 0) == int(bad)
+        by_id = dict(zip(ids, image.reshape(-1, 4, 2)))
+        send(seq, ids, by_id.__getitem__)
+        if bad:
+            spin_for(node, 0.15)
+            return
+        spin_until(node, lambda: seq in poses and seq in transforms, f"Missing good tilted frame {seq}")
+        pose, tf = poses[seq], transforms[seq]
+        origin = np.array([0., 0., depth]) - rotation @ center
+        for pos, rot in ((pose.position, pose.orientation), (tf.translation, tf.rotation)):
+            np.testing.assert_allclose([pos.x, pos.y, pos.z], origin, atol=1e-4)
+            # Compare equivalent quaternion signs and confirm TF actually took effect.
+            actual = np.array([rot.x, rot.y, rot.z, rot.w])
+            np.testing.assert_allclose(actual if rot.w >= 0 else -actual, [q.x, q.y, q.z, q.w], atol=1e-4)
+
+    rejected = set()
+    # In the valid single-marker case the map origin itself is behind the
+    # camera. The check must apply to observed corners, not the whole board.
+    for start, ids, near in ((20, (142,), 0.125), (30, VISIBLE, 0.375)):
+        frame(start, ids, 2 * near, False)
+        for seq in range(start + 1, start + 4):
+            rejected.add(seq)
+            frame(seq, ids, near, True)
+        frame(start + 4, ids, 2 * near, False)
+    spin_for(node, 0.2)
+    assert rejected.isdisjoint(poses) and rejected.isdisjoint(transforms), (
+        "Published a corner behind the camera after tilt correction "
+        f"(pose {sorted(rejected.intersection(poses))}, TF {sorted(rejected.intersection(transforms))})")
+
+
+def check_geometry(node, *, tilt=False):
     qos = qos_profile_sensor_data
     calibration = node.create_publisher(CameraInfo, "/geometry_test/info", qos)
     detections = node.create_publisher(MarkerArray, "/geometry_test/markers", qos)
@@ -81,17 +146,21 @@ def check_geometry(node):
     info.k = K.ravel().tolist()
     info.d = D.tolist()
 
-    def send(seq, ids):
+    def send(seq, ids, project=pixels):
         info.header.stamp.sec = seq
         calibration.publish(info)
         spin_for(node, 0.05)
         observations = MarkerArray(header=info.header)
         for marker_id in ids:
             marker = Marker(id=marker_id, length=SIDE)
-            for corner, (u, v) in zip((marker.c1, marker.c2, marker.c3, marker.c4), pixels(marker_id)):
+            for corner, (u, v) in zip((marker.c1, marker.c2, marker.c3, marker.c4), project(marker_id)):
                 corner.x, corner.y = float(u), float(v)
             observations.markers.append(marker)
         detections.publish(observations)
+
+    if tilt:
+        check_tilt(node, info, send, poses, transforms)
+        return
 
     def valid(seq, ids):
         send(seq, ids)
@@ -130,10 +199,10 @@ def main():
         board.write_text("".join(f"{i} {SIDE} {x} {y} 0 0 0 0\n" for i, (x, y) in CENTERS.items()))
         load = component_container(node, cleanup, "test_geometry")
         load("aruco_pose", "ArucoMapNode", {
-            "map": str(board), "frame_id": BOARD, "known_vertical": "synthetic_vertical",
+            "map": str(board), "frame_id": BOARD, "known_vertical": VERTICAL,
             "camera_info_topic": "/geometry_test/info", "markers_topic": "/geometry_test/markers",
         }, intra_process=True, remaps=["/aruco_map/pose:=/geometry_test/pose"])
-        check_geometry(node)
+        check_geometry(node, tilt="--tilt-only" in sys.argv)
 
 
 if __name__ == "__main__":

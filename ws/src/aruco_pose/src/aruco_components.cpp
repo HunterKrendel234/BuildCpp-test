@@ -1006,6 +1006,28 @@ private:
       tf2::fromMsg(transform.transform.rotation, camera_from_map);
       const auto camera_to_map_origin = tf2::Vector3(translation[0], translation[1], translation[2]) -
         tf2::quatRotate(camera_from_map, tf2::Vector3(center[0], center[1], center[2]));
+      // Tilt correction preserves the centroid, but can move a corner behind
+      // the optical plane. Check the exact transform shared by TF and pose.
+      if (!std::isfinite(camera_to_map_origin.length2()) ||
+        !std::isfinite(camera_from_map.length2()) || camera_from_map.length2() <= 0.0)
+      {
+        return;
+      }
+      const auto optical_axis = tf2::quatRotate(camera_from_map.inverse(), tf2::Vector3(0, 0, 1));
+      for (const auto & marker : detected.markers) {
+        if (marker.id >= marker_indices_.size() || marker_indices_[marker.id] < 0) {
+          continue;
+        }
+        for (const auto & corner : object_points_[marker_indices_[marker.id]]) {
+          const auto depth = camera_to_map_origin.z() +
+            optical_axis.dot(tf2::Vector3(corner.x, corner.y, corner.z));
+          if (!std::isfinite(depth) || depth <= 0.0) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+              "Skipping map pose with nonpositive optical depth");
+            return;
+          }
+        }
+      }
       transform.transform.translation.x = camera_to_map_origin.x();
       transform.transform.translation.y = camera_to_map_origin.y();
       transform.transform.translation.z = camera_to_map_origin.z();
