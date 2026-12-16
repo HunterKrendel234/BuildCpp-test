@@ -390,10 +390,14 @@ private:
     if (!first_image_ || !camera_info_ || waiting_for_map_) {
       return;
     }
-    auto image = std::move(first_image_);
-    if (image->header == camera_info_->header &&
-      SteadyClock::now() - first_image_time_ <= 100ms)
-    {
+    if (SteadyClock::now() - first_image_time_ > 100ms) {
+      first_image_.reset();
+      return;
+    }
+    // An earlier CameraInfo can arrive first. Keep the pending image until
+    // its own calibration arrives or another image supersedes it.
+    if (first_image_->header == camera_info_->header) {
+      auto image = std::move(first_image_);
       detect(image);
     }
   }
@@ -426,6 +430,7 @@ private:
       first_image_time_ = SteadyClock::now();
       return;
     }
+    first_image_.reset();
     if (camera_info_->header.frame_id != message->header.frame_id ||
       camera_info_->width != message->width || camera_info_->height != message->height)
     {

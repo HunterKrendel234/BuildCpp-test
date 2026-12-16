@@ -5,19 +5,27 @@ test "$(uname -m)" = aarch64
 test "$ID:$VERSION_ID" = ubuntu:24.04
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 upstream=0bea67c2a5d84004eafb64fa09370d3c4a4d082c
-db="$RUNNER_TEMP/base.git"
+archive="$RUNNER_TEMP/rc2.tar.gz"
 src="$RUNNER_TEMP/rc2"
-git init --bare -q "$db"
-git -C "$db" fetch --no-tags --quiet --depth=1 https://github.com/HunterKrendel234/CloverOS.git "$upstream"
-test "$(git -C "$db" rev-parse FETCH_HEAD)" = "$upstream"
-test "$(git -C "$db" rev-parse 'FETCH_HEAD^{tree}')" = 0d1f916b0331edd9c3e7ebd8d189c05c6434fba6
+curl -fsS --retry 3 "https://codeload.github.com/HunterKrendel234/CloverOS/tar.gz/$upstream" -o "$archive"
+echo "6dcb2eae51b4cfd307f27158a8063f58f3204393bb3ddfda36922ea0d0fea864  $archive" | sha256sum --strict --status -c -
 mkdir "$src" "$RUNNER_TEMP/out"
 # Only public upstream paths used by the build and offline compatibility checks.
-git -C "$db" archive "$upstream" -- ws/src system/bin system/clover-growroot system/clover-show \
-  system/clover-wifi-manager.py system/etc/clover/autocalib.yaml 'image_builder/*.sh' \
-  tools/rmw-cyclonedds-backport .github/workflows/build-image.yml | tar -xf - -C "$src"
+paths=('ws/src/*' 'system/bin/*' system/clover-growroot system/clover-show system/clover-wifi-manager.py
+       system/etc/clover/autocalib.yaml 'image_builder/*.sh' 'tools/rmw-cyclonedds-backport/*'
+       .github/workflows/build-image.yml)
+for i in "${!paths[@]}"; do paths[$i]="CloverOS-$upstream/${paths[$i]}"; done
+tar -xzf "$archive" -C "$src" --strip-components=1 --wildcards "${paths[@]}"
+rm -- "$archive"
 mkdir "$src/baseline"
 cp -r "$src/ws/src/aruco_pose" "$src/ws/src/clover_peripherals" "$src/baseline/"
+mkdir "$src/previous"
+cp -r "$src/baseline/aruco_pose" "$src/previous/"
+previous=d187b5bb5e45283cf84266739223369004269137
+detector=ws/src/aruco_pose/src/aruco_components.cpp
+old="$src/previous/aruco_pose/src/aruco_components.cpp"
+curl -fsS --retry 3 "https://raw.githubusercontent.com/HunterKrendel234/BuildCpp-test/$previous/$detector" -o "$old"
+echo "bbb3829a98dd6911948e5cab6f2b881ec1503f3f0e8ef2a8b10523bf2e134910  $old" | sha256sum --strict --status -c -
 install -m 0644 LICENSE "$src/LICENSE"
 for path in ws/src/aruco_pose/src/aruco_components.cpp \
             ws/src/clover_peripherals/clover_peripherals/selfcheck.py \

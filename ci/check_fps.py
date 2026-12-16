@@ -48,6 +48,31 @@ def check_fps(node):
     image.header.frame_id = "synthetic_camera"
     info = CameraInfo(width=image.width, height=image.height)
     info.header.frame_id = image.header.frame_id
+    if "--late-info" in sys.argv or "--superseded" in sys.argv or "--expired" in sys.argv:
+        info.header.stamp = node.get_clock().now().to_msg()
+        spin_for(node, 0.01)
+        capture = node.get_clock().now().to_msg()
+        image.header.stamp = capture
+        images.publish(image)
+        spin_for(node, 0.02)
+        calibration.publish(info)  # Earlier than the pending image.
+        spin_for(node, 0.015)
+        assert not attempts, "Processed pending image with the wrong calibration"
+        if "--superseded" in sys.argv:
+            image.header.stamp = node.get_clock().now().to_msg()
+            images.publish(image)
+            spin_until(node, lambda: attempts == [stamp(image)], "New image was lost")
+        if "--expired" in sys.argv:
+            spin_for(node, 0.12)
+        info.header.stamp = capture
+        calibration.publish(info)
+        if "--late-info" in sys.argv:
+            spin_until(node, lambda: attempts == [stamp(image)], "Older CameraInfo consumed pending image")
+        spin_for(node, 0.12)
+        calibration.publish(info)
+        spin_for(node, 0.1)
+        assert attempts == ([] if "--expired" in sys.argv else [stamp(image)]), attempts
+        return
     # Deliberately invert callback order on startup, preserving the capture stamp.
     if "--cadence-only" not in sys.argv:
         image.header.stamp = node.get_clock().now().to_msg()
@@ -122,7 +147,7 @@ def main():
         load("aruco_pose", "ArucoDetectNode", {
             "image_topic": "/fps_test/image", "camera_info_topic": "/fps_test/info",
             "send_tf": False, "estimate_poses": False, "use_map_markers": False,
-            "max_fps": 15.0, "debug_fps": 10.0,
+            "max_fps": 0.0 if "--superseded" in sys.argv else 15.0, "debug_fps": 10.0,
         }, intra_process=True, remaps=["/aruco_detect/markers:=/fps_test/markers",
                                       "/aruco_detect/debug:=/fps_test/debug"])
         check_fps(node)

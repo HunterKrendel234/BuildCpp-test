@@ -78,6 +78,51 @@ source /opt/ros/jazzy/setup.bash
 cd ws
 export CFLAGS="-ffile-prefix-map=/src/=./" CXXFLAGS="-ffile-prefix-map=/src/=./"
 export CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2
+# Construct a clean RC2 workspace with exactly the reviewed diagnostic pair.
+# No experimental prefix has been sourced here. The production overlay is
+# built and tested separately below, including all camera regressions.
+transfer="$(mktemp -d)/ws"
+mkdir "$transfer"
+cp -R /src/system "$transfer/../system"
+(
+    cd "$transfer"
+    cp -R /src/ws/src .
+    cp /src/baseline/aruco_pose/src/aruco_components.cpp src/aruco_pose/src/
+    sha256sum --strict -c - <<'HASHES'
+7771ae014a021a2cb2567ee0b3e2cc33d9bc4ec24e7d5a85cbff07360591a3d9  src/aruco_pose/src/aruco_components.cpp
+48bf53dbbb07317381637cc5edcab247909141df0657e57725629ea98f4a7760  src/clover_peripherals/clover_peripherals/selfcheck.py
+0962c8cfc7ebde48e54a13447a6d88ef42848351107ae4721e87ae99d75433c8  src/clover_peripherals/tests/test_selfcheck.py
+HASHES
+    stage "RC2 with diagnostic pair only" colcon build --executor sequential \
+        --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+    source install/setup.bash
+    export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID=81
+    export CYCLONEDDS_URI="file://$PWD/install/clover_bringup/share/clover_bringup/config/cyclonedds.xml"
+    stage "Check isolated installed modules" python3 -B - <<'PY'
+from pathlib import Path
+from ament_index_python.packages import get_package_prefix
+from clover_peripherals import selfcheck
+for pkg in ("aruco_pose", "clover_peripherals", "clover_compat", "clover_show", "clover_core"):
+    assert Path(get_package_prefix(pkg)) == Path.cwd() / "install" / pkg
+installed = Path(selfcheck.__file__)
+assert installed.resolve().is_relative_to(Path.cwd() / "install/clover_peripherals")
+assert installed.read_bytes() == Path("src/clover_peripherals/clover_peripherals/selfcheck.py").read_bytes()
+PY
+    stage "Isolated colcon tests" colcon test --executor sequential --return-code-on-test-failure
+    stage "Isolated test result" colcon test-result --verbose
+    for package in clover_bringup clover_compat clover_peripherals clover_show clover_web; do
+        PYTHONPATH="$PWD/src/$package:$PYTHONPATH" stage "Isolated $package" \
+            python3 -B -m unittest discover -s "src/$package/tests"
+        grep -Eq '^Ran [1-9][0-9]* tests? in ' "$logfile"
+        if grep -q '^OK (skipped=' "$logfile"; then exit 1; fi
+    done
+    tests=src/clover_bringup/tests
+    ROS_DOMAIN_ID=82 stage "Isolated RC2 graph" python3 -B "$tests/check_graph.py"
+    ROS_DOMAIN_ID=83 stage "Isolated RC2 covariance" python3 -B "$tests/check_graph.py" --pose-cov
+    ROS_DOMAIN_ID=84 stage "Isolated RC2 MAVROS" python3 -B "$tests/check_graph.py" --mavros
+    ROS_DOMAIN_ID=85 stage "Isolated RC2 Show" python3 -B "$tests/check_offboard.py"
+    ROS_DOMAIN_ID=86 stage "Isolated RC2 clock" python3 -B "$tests/check_vision_clock.py"
+)
 stage "Release workspace" colcon build --executor sequential --event-handlers console_direct+ \
     --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 # shellcheck disable=SC1091
@@ -87,11 +132,9 @@ export CYCLONEDDS_URI="file://$PWD/install/clover_bringup/share/clover_bringup/c
 test -f "${CYCLONEDDS_URI#file://}"
 
 # Prove the new tests catch the intended failure on the unmodified RC2.
-# Only the old detector needs a second build. Its C++ dependencies are unchanged.
+# Reuse the stock detector from the isolated workspace.
 (
-    cd "$(mktemp -d)"
-    stage "RC2 detector control" colcon build --base-paths /src/baseline/aruco_pose \
-        --cmake-args -DCMAKE_BUILD_TYPE=Release
+    cd "$transfer"
     # shellcheck disable=SC1091
     source install/local_setup.bash
     export PYTHONPATH="/src/baseline/clover_peripherals:$PYTHONPATH"
@@ -120,6 +163,13 @@ PY
         python3 -B /ci/check_geometry.py --tilt-only
     ROS_DOMAIN_ID=70 reproduce 'AssertionError: Delayed markers lost the capture-time IMU on both outputs' \
         python3 -B /ci/check_geometry.py --imu-only
+    cd "$(mktemp -d)"
+    stage "Previous detector control" colcon build --base-paths /src/previous/aruco_pose \
+        --cmake-args -DCMAKE_BUILD_TYPE=Release
+    source install/local_setup.bash
+    test "$(ros2 pkg prefix aruco_pose)" = "$PWD/install/aruco_pose"
+    ROS_DOMAIN_ID=76 reproduce 'AssertionError: Older CameraInfo consumed pending image' \
+        python3 -B /ci/check_fps.py --late-info
 )
 
 failed=0
@@ -149,6 +199,9 @@ ROS_DOMAIN_ID=71 stage "detector cadence and first frame" python3 -B /ci/check_f
 ROS_DOMAIN_ID=72 stage "map consistency and recovery" python3 -B /ci/check_geometry.py || failed=1
 ROS_DOMAIN_ID=74 stage "corner depth after tilt correction" python3 -B /ci/check_geometry.py --tilt-only || failed=1
 ROS_DOMAIN_ID=75 stage "capture-time IMU and reset" python3 -B /ci/check_geometry.py --imu-only || failed=1
+ROS_DOMAIN_ID=77 stage "earlier calibration before matching stamp" python3 -B /ci/check_fps.py --late-info || failed=1
+ROS_DOMAIN_ID=78 stage "new image replaces pending frame" python3 -B /ci/check_fps.py --superseded || failed=1
+ROS_DOMAIN_ID=79 stage "pending image expiry" python3 -B /ci/check_fps.py --expired || failed=1
 test "$failed" -eq 0
 for package in clover_msgs clover_core aruco_pose clover_peripherals; do
     install -m 0644 /src/LICENSE "install/$package/share/$package/LICENSE"
