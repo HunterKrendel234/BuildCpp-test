@@ -45,6 +45,9 @@ SAMPLES
 mkdir "$src/previous"
 cp -r "$src/baseline/aruco_pose" "$src/previous/"
 previous=d187b5bb5e45283cf84266739223369004269137
+verified=bf432c0a05cce0e31e63786e213f94fe2799e8ca
+curl -fsS --retry 3 "https://raw.githubusercontent.com/HunterKrendel234/BuildCpp-test/$verified/ci/candidate/aruco_components.cpp" -o "$src/previous/verified.cpp"
+echo "c7060dc1e261666401f51b37d37b53659fbaac5773148c92b2b5bf3011e9ffd2  $src/previous/verified.cpp" | sha256sum --strict -c -
 detector=ws/src/aruco_pose/src/aruco_components.cpp
 old="$src/previous/aruco_pose/src/aruco_components.cpp"
 curl -fsS --retry 3 "https://raw.githubusercontent.com/HunterKrendel234/BuildCpp-test/$previous/$detector" -o "$old"

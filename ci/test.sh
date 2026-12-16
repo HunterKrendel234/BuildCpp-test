@@ -89,9 +89,32 @@ cp -R /src/system "$transfer/../system"
 (
     cd "$transfer"
     cp -R /src/ws/src .
-    cp /ci/candidate/aruco_components.cpp src/aruco_pose/src/
     cp /src/baseline/vpe_publisher_node.cpp src/clover_core/src/
     rm src/clover_bringup/tests/check_vpe_alignment.py
+    # Also validate the software-only transfer independently of a hardware
+    # decision on the first frame. The camera suite below remains mandatory.
+    rm src/clover_bringup/tests/check_aruco_start.py
+    cp /src/previous/verified.cpp src/aruco_pose/src/aruco_components.cpp
+    (
+        stage "Software-only transfer with the previously verified detector" colcon build --executor sequential \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+        source install/setup.bash
+        export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID=49
+        export CYCLONEDDS_URI="file://$PWD/install/clover_bringup/share/clover_bringup/config/cyclonedds.xml"
+        stage "Software-only transfer colcon" colcon test --executor sequential --return-code-on-test-failure
+        stage "Software-only transfer results" colcon test-result --verbose
+        for package in clover_bringup clover_compat clover_peripherals clover_show clover_web; do
+            PYTHONPATH="$PWD/src/$package:$PYTHONPATH" stage "Software-only transfer $package" \
+                python3 -B -m unittest discover -s "src/$package/tests"
+            grep -Eq '^Ran [1-9][0-9]* tests? in ' "$logfile"
+            if grep -q '^OK (skipped=' "$logfile"; then exit 1; fi
+        done
+        stage "Software-only transfer v0.24 examples" python3 -B /ci/check_legacy_flight.py
+        stage "Software-only transfer Show integration" python3 -B src/clover_bringup/tests/check_offboard.py
+        ROS_DOMAIN_ID=48 stage "Software-only detector order" python3 -B /ci/check_fps.py --observe-order
+    )
+    cp /ci/candidate/aruco_components.cpp src/aruco_pose/src/
+    cp /src/ws/src/clover_bringup/tests/check_aruco_start.py src/clover_bringup/tests/
     sha256sum --strict -c - <<'HASHES'
 69e0a2541b3f29027391a8edc712fa0d6619ca99a9d09891d8ae3b66ed904802  src/aruco_pose/src/aruco_components.cpp
 028dde75945143c6ae463b0357c2cffe07ba0c46f724a60c9bf9ca7a4671c567  src/clover_bringup/tests/check_aruco_start.py

@@ -1,6 +1,6 @@
 --- a/ws/src/clover_show/clover_show/client.py
 +++ b/ws/src/clover_show/clover_show/client.py
-@@ -793,3 +793,9 @@
+@@ -793,4 +793,10 @@
                      for header, content in decoder.feed(data):
 +                        # A send failure can invalidate a stream while decoded
 +                        # requests are still buffered. Recheck before dispatch.
@@ -11,6 +11,7 @@
                          try:
 -                            self._process_message(header, content)
 +                            self._process_message(header, content, session=session)
+                         except Exception as exc:
 @@ -870 +876,2 @@
 -    def _process_message(self, header: dict[str, Any], content: Any) -> None:
 +    def _process_message(self, header: dict[str, Any], content: Any,

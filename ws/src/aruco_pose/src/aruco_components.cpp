@@ -414,6 +414,7 @@ private:
     // its own calibration arrives or another image supersedes it.
     if (first_image_->header == camera_info_->header) {
       auto image = std::move(first_image_);
+      RCLCPP_INFO_ONCE(get_logger(), "ArUco startup matched a buffered capture");
       detect(image);
     }
   }
@@ -588,6 +589,7 @@ private:
       }
       if (output) {
         marker_pub_->publish(std::move(output));
+        RCLCPP_INFO_ONCE(get_logger(), "ArUco startup published a detection result");
       }
       last_detected_header_ = message->header;
       if (publish_debug) {
