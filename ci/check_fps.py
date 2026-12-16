@@ -48,6 +48,42 @@ def check_fps(node):
     image.header.frame_id = "synthetic_camera"
     info = CameraInfo(width=image.width, height=image.height)
     info.header.frame_id = image.header.frame_id
+    if "--disable-pending" in sys.argv or "--repeat-image" in sys.argv:
+        image.header.stamp = node.get_clock().now().to_msg()
+        initial = stamp(image)
+        images.publish(image)
+        spin_for(node, 0.02)
+        if "--late-info" in sys.argv:
+            info.header.stamp.sec = image.header.stamp.sec - 1
+            calibration.publish(info)
+            spin_for(node, 0.01)
+        info.header.stamp = image.header.stamp
+        assert not attempts, "Attempt before calibration"
+        if "--disable-pending" in sys.argv:
+            update(enabled=False)
+            update(enabled=True)
+            calibration.publish(info)
+            spin_for(node, 0.15)
+            assert not attempts, "Pending image survived disable"
+        else:
+            calibration.publish(info)
+            spin_until(node, lambda: attempts == [initial], "Pending image was lost")
+            images.publish(image)
+            spin_for(node, 0.15)
+            assert attempts == [initial], "Repeated image produced duplicate detection"
+        # A fresh capture must still pass, even after the clock moves back.
+        image.header.stamp = node.get_clock().now().to_msg()
+        image.header.stamp.sec -= 1
+        expected = attempts + [stamp(image)]
+        images.publish(image)
+        spin_until(node, lambda: attempts == expected, "Fresh frame after time reset was lost")
+        # A zero stamp does not identify a unique capture.
+        image.header.stamp.sec = image.header.stamp.nanosec = 0
+        for _ in range(2):
+            expected.append(0)
+            images.publish(image)
+            spin_until(node, lambda: attempts == expected, "Lost unstamped frame")
+        return
     if "--late-info" in sys.argv or "--superseded" in sys.argv or "--expired" in sys.argv:
         info.header.stamp = node.get_clock().now().to_msg()
         spin_for(node, 0.01)
@@ -147,7 +183,8 @@ def main():
         load("aruco_pose", "ArucoDetectNode", {
             "image_topic": "/fps_test/image", "camera_info_topic": "/fps_test/info",
             "send_tf": False, "estimate_poses": False, "use_map_markers": False,
-            "max_fps": 0.0 if "--superseded" in sys.argv else 15.0, "debug_fps": 10.0,
+            "max_fps": 0.0 if {"--superseded", "--disable-pending", "--repeat-image"} & set(sys.argv) else 15.0,
+            "debug_fps": 10.0,
         }, intra_process=True, remaps=["/aruco_detect/markers:=/fps_test/markers",
                                       "/aruco_detect/debug:=/fps_test/debug"])
         check_fps(node)

@@ -283,6 +283,11 @@ public:
             set_rate(param.as_double(), debug_period_, next_debug_);
           } else if (name == "enabled") {
             enabled_ = param.as_bool();
+            if (!enabled_) {
+              first_image_.reset();
+              std::lock_guard<std::mutex> lock(debug_mutex_);
+              pending_debug_.reset();
+            }
           } else if (name == "estimate_poses") {
             estimate_poses_ = param.as_bool();
           } else if (name == "send_tf") {
@@ -438,6 +443,12 @@ private:
         "Skipping ArUco frame: camera frame or resolution does not match CameraInfo");
       return;
     }
+    // A buffered capture can be delivered again once calibration is ready.
+    // Ignore consecutive repeats only. Zero stamps and clock resets are valid inputs.
+    const auto & stamp = message->header.stamp;
+    if ((stamp.sec != 0 || stamp.nanosec != 0) && message->header == last_detected_header_) {
+      return;
+    }
     const auto now = SteadyClock::now();
     if (now + 1ms < next_detection_) {
       return;
@@ -569,6 +580,7 @@ private:
       if (output) {
         marker_pub_->publish(std::move(output));
       }
+      last_detected_header_ = message->header;
       if (publish_debug) {
         std::lock_guard<std::mutex> lock(debug_mutex_);
         pending_debug_ = DebugFrame{message, std::move(corners), std::move(ids),
@@ -588,6 +600,7 @@ private:
   bool waiting_for_map_{false};
   sensor_msgs::msg::Image::ConstSharedPtr first_image_;
   SteadyClock::time_point first_image_time_{};
+  sensor_msgs::msg::Image::_header_type last_detected_header_;
   bool estimate_map_marker_poses_{true};
   std::chrono::duration<double> detection_period_{}, debug_period_{};
   FrameTime next_detection_{}, next_debug_{};

@@ -170,6 +170,10 @@ PY
     test "$(ros2 pkg prefix aruco_pose)" = "$PWD/install/aruco_pose"
     ROS_DOMAIN_ID=76 reproduce 'AssertionError: Older CameraInfo consumed pending image' \
         python3 -B /ci/check_fps.py --late-info
+    ROS_DOMAIN_ID=87 reproduce 'AssertionError: Pending image survived disable' \
+        python3 -B /ci/check_fps.py --disable-pending
+    ROS_DOMAIN_ID=88 reproduce 'AssertionError: Repeated image produced duplicate detection' \
+        python3 -B /ci/check_fps.py --repeat-image
 )
 
 failed=0
@@ -202,6 +206,10 @@ ROS_DOMAIN_ID=75 stage "capture-time IMU and reset" python3 -B /ci/check_geometr
 ROS_DOMAIN_ID=77 stage "earlier calibration before matching stamp" python3 -B /ci/check_fps.py --late-info || failed=1
 ROS_DOMAIN_ID=78 stage "new image replaces pending frame" python3 -B /ci/check_fps.py --superseded || failed=1
 ROS_DOMAIN_ID=79 stage "pending image expiry" python3 -B /ci/check_fps.py --expired || failed=1
+ROS_DOMAIN_ID=89 stage "disable discards pending frame" python3 -B /ci/check_fps.py --disable-pending || failed=1
+ROS_DOMAIN_ID=90 stage "consecutive duplicate and clock reset" python3 -B /ci/check_fps.py --repeat-image || failed=1
+ROS_DOMAIN_ID=91 stage "disable after late calibration" python3 -B /ci/check_fps.py --disable-pending --late-info || failed=1
+ROS_DOMAIN_ID=92 stage "duplicate after late calibration" python3 -B /ci/check_fps.py --repeat-image --late-info || failed=1
 test "$failed" -eq 0
 for package in clover_msgs clover_core aruco_pose clover_peripherals; do
     install -m 0644 /src/LICENSE "install/$package/share/$package/LICENSE"
