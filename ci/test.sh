@@ -174,6 +174,10 @@ PY
         python3 -B /ci/check_fps.py --disable-pending
     ROS_DOMAIN_ID=88 reproduce 'AssertionError: Repeated image produced duplicate detection' \
         python3 -B /ci/check_fps.py --repeat-image
+    ROS_DOMAIN_ID=93 reproduce 'AssertionError: Removed marker retained old map length' \
+        python3 -B /ci/check_mobile.py
+    ROS_DOMAIN_ID=94 reproduce 'AssertionError: Rejected three consistent markers with one wrong known ID' \
+        python3 -B /ci/check_geometry.py --consensus-only
 )
 
 failed=0
@@ -210,6 +214,8 @@ ROS_DOMAIN_ID=89 stage "disable discards pending frame" python3 -B /ci/check_fps
 ROS_DOMAIN_ID=90 stage "consecutive duplicate and clock reset" python3 -B /ci/check_fps.py --repeat-image || failed=1
 ROS_DOMAIN_ID=91 stage "disable after late calibration" python3 -B /ci/check_fps.py --disable-pending --late-info || failed=1
 ROS_DOMAIN_ID=92 stage "duplicate after late calibration" python3 -B /ci/check_fps.py --repeat-image --late-info || failed=1
+ROS_DOMAIN_ID=95 stage "unmapped markers and map replacement" python3 -B /ci/check_mobile.py || failed=1
+ROS_DOMAIN_ID=96 stage "map consensus and ambiguous markers" python3 -B /ci/check_geometry.py --consensus-only || failed=1
 test "$failed" -eq 0
 for package in clover_msgs clover_core aruco_pose clover_peripherals; do
     install -m 0644 /src/LICENSE "install/$package/share/$package/LICENSE"

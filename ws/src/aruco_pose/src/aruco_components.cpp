@@ -377,15 +377,26 @@ private:
 
   void receive_map(const MarkerArray & map)
   {
-    map_ids_.clear();
+    // Replace the complete map snapshot without losing explicit service overrides.
+    map_lengths_.clear();
     for (const auto & marker : map.markers) {
-      map_ids_.insert(static_cast<int>(marker.id));
-      if (use_map_markers_ && !length_overrides_.contains(static_cast<int>(marker.id))) {
-        length_overrides_[static_cast<int>(marker.id)] = marker.length;
-      }
+      map_lengths_.try_emplace(static_cast<int>(marker.id), marker.length);
     }
     waiting_for_map_ = false;
     process_first_image();
+  }
+
+  double marker_length(int id) const
+  {
+    if (const auto it = length_overrides_.find(id); it != length_overrides_.end()) {
+      return it->second;
+    }
+    if (use_map_markers_) {
+      if (const auto it = map_lengths_.find(id); it != map_lengths_.end()) {
+        return it->second;
+      }
+    }
+    return length_;
   }
 
   // The executor may deliver the first image before the matching CameraInfo
@@ -467,8 +478,8 @@ private:
     const bool skip_map_poses = use_map_markers_ && !estimate_map_marker_poses_;
     const auto needs_pose = [this, skip_map_poses, markers_subscribed, publish_debug](int id) {
         return estimate_poses_ && camera_info_->k[0] > 0.0 && camera_info_->k[4] > 0.0 &&
-               (markers_subscribed || publish_debug || (send_tf_ && !map_ids_.contains(id))) &&
-               (!skip_map_poses || !map_ids_.contains(id));
+               (markers_subscribed || publish_debug || (send_tf_ && !map_lengths_.contains(id))) &&
+               (!skip_map_poses || !map_lengths_.contains(id));
       };
     try {
       const auto shared_image = cv_bridge::toCvShare(message);
@@ -527,9 +538,7 @@ private:
         }
         Marker marker;
         marker.id = static_cast<uint32_t>(ids[index]);
-        const auto override = length_overrides_.find(ids[index]);
-        marker.length = static_cast<float>(
-          override == length_overrides_.end() ? length_ : override->second);
+        marker.length = static_cast<float>(marker_length(ids[index]));
         if (output) {
           set_marker_corners(marker, corners[index]);
         }
@@ -556,7 +565,7 @@ private:
             marker.pose.orientation = align_to_vertical(
               marker.pose.orientation, vertical.transform.rotation, flip_vertical_, auto_flip_);
           }
-          if (send_tf_ && !map_ids_.contains(ids[index]) && broadcast_ids.insert(ids[index]).second) {
+          if (send_tf_ && !map_lengths_.contains(ids[index]) && broadcast_ids.insert(ids[index]).second) {
             geometry_msgs::msg::TransformStamped transform;
             transform.header = message->header;
             transform.child_frame_id = frame_prefix_ + std::to_string(ids[index]);
@@ -609,7 +618,7 @@ private:
   std::string frame_prefix_, image_topic_, camera_info_topic_, camera_frame_, fcu_frame_;
   std::string known_vertical_;
   std::chrono::duration<double> transform_timeout_{0.1};
-  std::unordered_set<int> map_ids_;
+  std::unordered_map<int, double> map_lengths_;
   std::unordered_map<int, double> length_overrides_;
   std::mutex debug_mutex_;
   std::optional<DebugFrame> pending_debug_;
@@ -974,22 +983,31 @@ private:
     return std::nullopt;
   }
 
+  struct MapFit
+  {
+    cv::Vec3d rotation, translation;
+    cv::Scalar center{};
+    std::optional<size_t> omitted;  // Index in the original detection message.
+    bool clear_outlier{false};
+  };
+
   // A known ID alone does not establish that its four corners fit this map.
   // Check before correcting tilt, in the same camera model as the PnP fit.
-  bool consistent_projection(const cv::Mat & points, const cv::Vec3d & rvec, const cv::Vec3d & tvec)
+  bool consistent_projection(const cv::Mat & points, size_t kept_points, MapFit & fit)
   {
-    cv::projectPoints(points, rvec, tvec, camera_matrix_, distortion_, projected_points_);
+    cv::projectPoints(points, fit.rotation, fit.translation, camera_matrix_, distortion_, projected_points_);
     cv::Matx33d orientation;
-    cv::Rodrigues(rvec, orientation);
+    cv::Rodrigues(fit.rotation, orientation);
     for (size_t first = 0; first < matched_image_points_.size(); first += 4) {
       double squared_error = 0.0;
       double perimeter = 0.0;
+      bool positive_depth = true;
       for (size_t i = 0; i < 4; ++i) {
         const auto & point = matched_object_points_[first + i];
         const double depth = orientation(2, 0) * point.x + orientation(2, 1) * point.y +
-          orientation(2, 2) * point.z + tvec[2];
+          orientation(2, 2) * point.z + fit.translation[2];
         if (!std::isfinite(depth) || depth <= 0.0) {
-          return false;
+          positive_depth = false;
         }
         const auto & observed = matched_image_points_[first + i];
         const auto error = observed - projected_points_[first + i];
@@ -999,13 +1017,84 @@ private:
       // Reject gross conflicts only. Allow three pixels or a quarter of a
       // marker side RMS, whichever is larger, including for foreshortening.
       const double tolerance = std::max(3.0, perimeter / 16.0);
-      if (!std::isfinite(squared_error) || !std::isfinite(perimeter) ||
-        perimeter <= 0.0 || squared_error > 4.0 * tolerance * tolerance)
-      {
+      const double limit = 4.0 * tolerance * tolerance;
+      const bool valid = positive_depth && std::isfinite(squared_error) &&
+        std::isfinite(perimeter) && perimeter > 0.0;
+      if (first >= kept_points) {
+        // The omitted marker must miss by more than twice its normal RMS tolerance.
+        fit.clear_outlier = valid && squared_error > 4.0 * limit;
+      } else if (!valid || squared_error > limit) {
         return false;
       }
     }
     return true;
+  }
+
+  std::optional<MapFit> fit_map(
+    const MarkerArray & detected, std::optional<size_t> omitted = std::nullopt)
+  {
+    MapFit fit;
+    fit.omitted = omitted;
+    matched_object_points_.clear();
+    matched_image_points_.clear();
+    const auto append = [this](const Marker & marker) {
+        const auto & corners = object_points_[marker_indices_[marker.id]];
+        matched_object_points_.insert(matched_object_points_.end(), corners.begin(), corners.end());
+        matched_image_points_.emplace_back(marker.c1.x, marker.c1.y);
+        matched_image_points_.emplace_back(marker.c2.x, marker.c2.y);
+        matched_image_points_.emplace_back(marker.c3.x, marker.c3.y);
+        matched_image_points_.emplace_back(marker.c4.x, marker.c4.y);
+      };
+    for (const auto index : matched_indices_) {
+      if (index != omitted) {
+        append(detected.markers[index]);
+      }
+    }
+    const auto kept_points = matched_object_points_.size();
+    if (omitted) {
+      append(detected.markers[*omitted]);  // Project it, but never use it in the fit or centroid.
+    }
+    cv::Mat objects(matched_object_points_), images(matched_image_points_);
+    const int end = static_cast<int>(kept_points);
+    if (!known_vertical_.empty()) {
+      // Rebuild from the unmodified map and center on just the retained corners.
+      fit.center = cv::mean(objects.rowRange(0, end));
+      cv::subtract(objects, fit.center, objects);
+    }
+    if (!cv::solvePnP(objects.rowRange(0, end), images.rowRange(0, end), camera_matrix_,
+        distortion_, fit.rotation, fit.translation, false, cv::SOLVEPNP_ITERATIVE) ||
+      !std::isfinite(cv::norm(fit.rotation)) || !std::isfinite(cv::norm(fit.translation)) ||
+      (!known_vertical_.empty() && fit.translation[2] <= 0.0))
+    {
+      return std::nullopt;
+    }
+    if (kept_points > 4 && !consistent_projection(objects, kept_points, fit)) {
+      return std::nullopt;
+    }
+    return fit;
+  }
+
+  std::optional<MapFit> estimate_map(const MarkerArray & detected)
+  {
+    if (auto full = fit_map(detected)) {
+      return full;
+    }
+    // At most six additional PnP solves, and at least three distinct IDs left.
+    // Never search only part of the list: that could conceal a second solution.
+    constexpr size_t max_attempts = 6;
+    if (matched_indices_.size() < 4 || matched_indices_.size() > max_attempts) {
+      return std::nullopt;
+    }
+    std::optional<MapFit> unique;
+    for (const auto index : matched_indices_) {
+      if (auto candidate = fit_map(detected, index)) {
+        if (unique || !candidate->clear_outlier) {
+          return std::nullopt;
+        }
+        unique = candidate;
+      }
+    }
+    return unique;
   }
 
   void process(const MarkerArray & detected)
@@ -1018,48 +1107,38 @@ private:
     }
     const rclcpp::Time markers_stamp(detected.header.stamp, get_clock()->get_clock_type());
     try {
-      matched_object_points_.clear();
-      matched_image_points_.clear();
-      for (const auto & marker : detected.markers) {
-        if (marker.id >= marker_indices_.size() || marker_indices_[marker.id] < 0) {
+      matched_indices_.clear();
+      marker_seen_.assign(object_points_.size(), false);
+      for (size_t index = 0; index < detected.markers.size(); ++index) {
+        const auto id = detected.markers[index].id;
+        if (id >= marker_indices_.size() || marker_indices_[id] < 0) {
           continue;
         }
-        const auto & corners = object_points_[marker_indices_[marker.id]];
-        matched_object_points_.insert(matched_object_points_.end(), corners.begin(), corners.end());
-        matched_image_points_.emplace_back(marker.c1.x, marker.c1.y);
-        matched_image_points_.emplace_back(marker.c2.x, marker.c2.y);
-        matched_image_points_.emplace_back(marker.c3.x, marker.c3.y);
-        matched_image_points_.emplace_back(marker.c4.x, marker.c4.y);
+        const auto map_index = marker_indices_[id];
+        if (marker_seen_[map_index]) {
+          RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+            "Skipping map pose with a repeated known marker ID");
+          return;
+        }
+        marker_seen_[map_index] = true;
+        matched_indices_.push_back(index);
       }
-      const auto matched_markers = matched_object_points_.size() / 4;
-      if (matched_markers == 0) {
+      if (matched_indices_.empty()) {
         return;
       }
-      cv::Mat object_points(matched_object_points_), image_points(matched_image_points_);
-      cv::Scalar center;
-      if (!known_vertical_.empty()) {
-        // Solve at the observed corners' centroid so the subsequent tilt correction
-        // keeps that point fixed in the image.
-        center = cv::mean(object_points);
-        cv::subtract(object_points, center, object_points);
-      }
-      cv::Vec3d rotation, translation;
-      if (!cv::solvePnP(object_points, image_points, camera_matrix_, distortion_,
-          rotation, translation, false, cv::SOLVEPNP_ITERATIVE) ||
-        !std::isfinite(cv::norm(rotation)) || !std::isfinite(cv::norm(translation)) ||
-        (!known_vertical_.empty() && translation[2] <= 0.0))
-      {
-        return;
-      }
-      if (matched_markers > 1 && !consistent_projection(object_points, rotation, translation)) {
+      const auto fit = estimate_map(detected);
+      if (!fit) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-          "Skipping inconsistent multi-marker map pose");
+          "Skipping map pose without a consistent fit");
         return;
       }
+      const auto & center = fit->center;
+      const auto & translation = fit->translation;
+      const auto matched_markers = matched_indices_.size() - fit->omitted.has_value();
       geometry_msgs::msg::TransformStamped transform;
       transform.header = detected.header;
       transform.child_frame_id = frame_id_;
-      transform.transform.rotation = quaternion_from_rvec(rotation);
+      transform.transform.rotation = quaternion_from_rvec(fit->rotation);
       if (const auto vertical = find_vertical(detected.header.frame_id, markers_stamp)) {
         transform.transform.rotation = align_to_vertical(
           transform.transform.rotation, *vertical, flip_vertical_, auto_flip_);
@@ -1076,10 +1155,11 @@ private:
         return;
       }
       const auto optical_axis = tf2::quatRotate(camera_from_map.inverse(), tf2::Vector3(0, 0, 1));
-      for (const auto & marker : detected.markers) {
-        if (marker.id >= marker_indices_.size() || marker_indices_[marker.id] < 0) {
+      for (const auto index : matched_indices_) {
+        if (index == fit->omitted) {
           continue;
         }
+        const auto & marker = detected.markers[index];
         for (const auto & corner : object_points_[marker_indices_[marker.id]]) {
           const auto depth = camera_to_map_origin.z() +
             optical_axis.dot(tf2::Vector3(corner.x, corner.y, corner.z));
@@ -1124,6 +1204,8 @@ private:
   bool flip_vertical_{false}, auto_flip_{false}, put_markers_count_to_covariance_{false};
   std::vector<int> ids_, marker_indices_;
   std::vector<std::array<cv::Point3f, 4>> object_points_;
+  std::vector<size_t> matched_indices_;
+  std::vector<bool> marker_seen_;
   std::vector<cv::Point3f> matched_object_points_;
   std::vector<cv::Point2f> matched_image_points_, projected_points_;
   MarkerArray map_markers_;

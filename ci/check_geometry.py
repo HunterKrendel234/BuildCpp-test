@@ -28,10 +28,12 @@ K = np.array([[640., 0., 320.], [0., 640., 240.], [0., 0., 1.]])
 D = np.zeros(5)
 HEIGHT, SIDE = 2., 0.25
 CENTERS = {141: (-0.25, 0.25), 142: (0.25, 0.25), 143: (-0.25, -0.25),
-           144: (0.25, -0.25), 210: (1.5, -0.25)}
+           144: (0.25, -0.25), 210: (1.5, -0.25),
+           145: (-0.75, 0.), 146: (0.75, 0.), 147: (0., 0.16), 148: (0., -0.16)}
 NEAR = (141, 142, 143)
 VISIBLE = (*NEAR, 144)
 CONFLICT = (*NEAR, 210)
+EXTERNAL = (204, 301)  # Absent from the map, respectively inside and outside the dictionary.
 
 
 def corners(marker_id):
@@ -42,7 +44,7 @@ def corners(marker_id):
 
 def pixels(marker_id):
     # The fourth square stays fixed in the image. Only the reported ID changes.
-    points = corners(144 if marker_id == 210 else marker_id)
+    points = corners(144 if marker_id == 210 or marker_id in EXTERNAL else marker_id)
     return points[:, :2] * [K[0, 0] / HEIGHT, -K[1, 1] / HEIGHT] + K[:2, 2]
 
 
@@ -212,15 +214,92 @@ def check_imu(node, send, poses, transforms):
     frame(53, -18)
 
 
-def check_geometry(node, *, tilt=False, imu=False):
+def check_consensus(node, send, valid, verify, poses, transforms):
+    valid(60, NEAR)
+    # Repeat the original input with distinct stamps. Only diagnose the old
+    # all-or-nothing rejection if both outputs work on either side of the gap.
+    for seq in range(61, 64):
+        send(seq, CONFLICT)
+        spin_for(node, 0.15)
+    valid(64, VISIBLE)
+    if all(seq not in poses and seq not in transforms for seq in range(61, 64)):
+        raise AssertionError("Rejected three consistent markers with one wrong known ID")
+    for seq in range(61, 64):
+        verify(seq, 3)
+
+    # A translated observation rules out reusing the pose of the last good frame.
+    valid(65, (210, *NEAR), count=3, shift=(32, -16))
+    valid(66, (142, 210, 145, 143, 141), count=4)
+    valid(67, (*EXTERNAL, *CONFLICT, 145, 146, *EXTERNAL), count=5)
+    valid(68, (*EXTERNAL, 141, *EXTERNAL), count=1)
+    seven = (*VISIBLE, 145, 146, 147)
+    valid(69, seven)
+
+    # Each outer square supports an opposite yaw. At either yaw both central
+    # squares agree within tolerance. The whole observation has no common fit.
+    ambiguous = (145, 146, 147, 148)
+
+    def opposing_yaws(i):
+        angle = math.radians({145: -12, 146: 12}.get(i, 0))
+        c, s = math.cos(angle), math.sin(angle)
+        return (pixels(i) - K[:2, 2]) @ np.array([[c, s], [-s, c]]) + K[:2, 2]
+
+    def fits(ids, project):
+        points = np.vstack([corners(i) for i in ids])
+        points -= points.mean(axis=0)
+        image = np.vstack([project(i) for i in ids]).astype(np.float32)
+        ok, rv, tv = cv2.solvePnP(points, image, K, D, flags=cv2.SOLVEPNP_ITERATIVE)
+        assert ok and np.all(points @ cv2.Rodrigues(rv)[0][2] + tv[2, 0] > 0)
+        projected = cv2.projectPoints(points, rv, tv, K, D)[0].reshape(-1, 2)
+        rms = np.sqrt(np.square(projected - image).sum(axis=1).reshape(-1, 4).mean(axis=1))
+        # All synthetic observations here are squares of at least 48 px.
+        squares = image.reshape(-1, 4, 2)
+        return np.all(rms <= np.linalg.norm(squares[:, 1] - squares[:, 0], axis=1) / 4)
+
+    assert not fits(ambiguous, opposing_yaws)
+    assert fits((145, 147, 148), opposing_yaws) and fits((146, 147, 148), opposing_yaws)
+
+    # A 48 px observation in place of an 80 px square misses each predicted
+    # corner by sqrt(2)*16 px. This exceeds one tolerance (12), but not two.
+    def moderate(i):
+        image = pixels(i)
+        return image.mean(axis=0) + 0.6 * (image - image.mean(axis=0)) if i == 147 else image
+
+    assert not fits((*VISIBLE, 147), moderate)
+    rejected = set()
+    for ids, project in (
+            ((143, 210), pixels),
+            ((141, 143, 210, *EXTERNAL), pixels),
+            ((*NEAR, 141), pixels),
+            ((*CONFLICT, 141), pixels),
+            ((*CONFLICT, 145, 146, 147), pixels),
+            (EXTERNAL, pixels),
+            (ambiguous, opposing_yaws),
+            ((*VISIBLE, 147), moderate)):
+        for _ in range(3):
+            seq = 70 + len(rejected)
+            rejected.add(seq)
+            send(seq, ids, project)
+            spin_for(node, 0.15)
+    valid(100, CONFLICT, count=3, shift=(-16, 32))
+    valid(101, VISIBLE)
+    valid(102, (141,))
+    spin_for(node, 0.2)
+    assert rejected.isdisjoint(poses) and rejected.isdisjoint(transforms), (
+        "Published a frame without unique support", sorted(rejected.intersection(poses)),
+        sorted(rejected.intersection(transforms)))
+
+
+def check_geometry(node, *, tilt=False, imu=False, consensus=False):
     qos = qos_profile_sensor_data
     calibration = node.create_publisher(CameraInfo, "/geometry_test/info", qos)
     detections = node.create_publisher(MarkerArray, "/geometry_test/markers", qos)
-    poses, transforms = {}, {}
+    poses, transforms, counts = {}, {}, {}
 
     def pose_received(message):
         assert message.header.frame_id == CAMERA
         poses[message.header.stamp.sec] = message.pose.pose
+        counts[message.header.stamp.sec] = message.pose.covariance[0]
 
     def tf_received(message):
         for item in message.transforms:
@@ -256,24 +335,45 @@ def check_geometry(node, *, tilt=False, imu=False):
         check_imu(node, send, poses, transforms)
         return
 
-    def valid(seq, ids):
-        send(seq, ids)
+    def verify(seq, count, shift=(0, 0)):
         spin_until(node, lambda: seq in poses and seq in transforms, f"Missing good frame {seq}")
         pose, tf = poses[seq], transforms[seq]
+        expected = [shift[0] * HEIGHT / K[0, 0], shift[1] * HEIGHT / K[1, 1], HEIGHT]
         for pos, rot in ((pose.position, pose.orientation), (tf.translation, tf.rotation)):
-            np.testing.assert_allclose([pos.x, pos.y, pos.z], [0, 0, HEIGHT], atol=1e-4)
+            np.testing.assert_allclose([pos.x, pos.y, pos.z], expected, atol=1e-4)
             np.testing.assert_allclose([abs(rot.x), rot.y, rot.z, rot.w], [1, 0, 0, 0], atol=1e-4)
+        if consensus:
+            assert counts[seq] == count, (seq, counts[seq], count)
+
+    def valid(seq, ids, *, count=None, shift=(0, 0)):
+        send(seq, ids, lambda i: pixels(i) + shift)
+        verify(seq, len(ids) if count is None else count, shift)
+
+    if consensus:
+        check_consensus(node, send, valid, verify, poses, transforms)
+        return
 
     valid(10, NEAR)
     valid(11, VISIBLE)
-    # Repeated, independently stamped inputs avoid mistaking one best-effort drop for rejection.
-    rejected = {12, 13, 14}
-    for seq in sorted(rejected):
+    # Keep the original RC2 control. An accepted frame must be correct on both
+    # outputs. The separate consensus test also requires publication.
+    for seq in range(12, 15):
         send(seq, CONFLICT)
         spin_for(node, 0.15)
     valid(15, VISIBLE)
     valid(16, NEAR)
     valid(17, (141,))
+    for seq in range(12, 15):
+        if seq in poses or seq in transforms:
+            try:
+                verify(seq, 3)
+            except AssertionError as error:
+                raise AssertionError(f"Published a contradictory map frame {seq}") from error
+    rejected = {18, 19, 20}
+    for seq in sorted(rejected):
+        send(seq, (141, 143, 210))
+        spin_for(node, 0.15)
+    valid(21, VISIBLE)
     spin_for(node, 0.2)
     assert rejected.isdisjoint(poses) and rejected.isdisjoint(transforms), (
         "Published a contradictory map frame", sorted(rejected.intersection(poses)),
@@ -283,9 +383,10 @@ def check_geometry(node, *, tilt=False, imu=False):
 def main():
     if not __debug__ or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("Run with assertions enabled in a loopback-only network namespace")
-    if sys.argv[1:] not in ([], ["--tilt-only"], ["--imu-only"]):
-        raise SystemExit("usage: check_geometry.py [--tilt-only | --imu-only]")
+    if sys.argv[1:] not in ([], ["--tilt-only"], ["--imu-only"], ["--consensus-only"]):
+        raise SystemExit("usage: check_geometry.py [--tilt-only | --imu-only | --consensus-only]")
     imu = "--imu-only" in sys.argv
+    consensus = "--consensus-only" in sys.argv
     check_fixture()
     rclpy.init(args=[])
     with ExitStack() as cleanup:
@@ -300,9 +401,10 @@ def main():
             remaps.append("/mavros/imu/data:=/geometry_test/imu")
         load("aruco_pose", "ArucoMapNode", {
             "map": str(board), "frame_id": BOARD, "known_vertical": "map" if imu else VERTICAL,
+            "put_markers_count_to_covariance": consensus,
             "camera_info_topic": "/geometry_test/info", "markers_topic": "/geometry_test/markers",
         }, intra_process=True, remaps=remaps)
-        check_geometry(node, tilt="--tilt-only" in sys.argv, imu=imu)
+        check_geometry(node, tilt="--tilt-only" in sys.argv, imu=imu, consensus=consensus)
 
 
 if __name__ == "__main__":
