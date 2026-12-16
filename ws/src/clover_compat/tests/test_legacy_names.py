@@ -1,9 +1,59 @@
-"""Compatibility checks for graph names and the historical service module."""
+"""Compatibility checks for graph names, sensor queues and the historical service module."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import rospy
+
+
+class SensorQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.node = Mock(spec=["get_publishers_info_by_topic"])
+        self.node.get_publishers_info_by_topic.return_value = []
+
+    def test_camera_queue_before_discovery(self):
+        from rclpy.qos import DurabilityPolicy, HistoryPolicy, ReliabilityPolicy, qos_profile_sensor_data
+
+        original_depth = qos_profile_sensor_data.depth
+        raw = rospy._qos_for_subscriber(self.node, "/main_camera/image_raw", 1)
+        preview = rospy._qos_for_subscriber(self.node, "/main_camera/image_raw_throttled", 3)
+        if (raw.depth, preview.depth) != (1, 3):
+            self.fail("Camera queue_size ignored before publisher discovery")
+        for profile in (raw, preview):
+            self.assertIsNot(profile, qos_profile_sensor_data)
+            self.assertEqual(profile.history, HistoryPolicy.KEEP_LAST)
+            self.assertEqual(profile.reliability, ReliabilityPolicy.BEST_EFFORT)
+            self.assertEqual(profile.durability, DurabilityPolicy.VOLATILE)
+        self.assertEqual(qos_profile_sensor_data.depth, original_depth)
+
+    def test_sensor_queue_on_discovery_error(self):
+        self.node.get_publishers_info_by_topic.side_effect = RuntimeError("Graph unavailable")
+        for topic in ("/main_camera/image_raw", "/optical_flow/preview"):
+            with self.subTest(topic=topic):
+                profile = rospy._qos_for_subscriber(self.node, topic, 2)
+                self.assertEqual(profile.depth, 2)
+                self.node.get_publishers_info_by_topic.assert_called_with(topic)
+
+    def test_discovered_camera_preserves_offered_policies(self):
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+
+        offer = QoSProfile(depth=8, reliability=ReliabilityPolicy.RELIABLE,
+                           durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.node.get_publishers_info_by_topic.return_value = [Mock(qos_profile=offer)]
+        profile = rospy._qos_for_subscriber(self.node, "/main_camera/image_raw", 1)
+        self.assertEqual(profile.depth, 1)
+        self.assertEqual(profile.reliability, offer.reliability)
+        self.assertEqual(profile.durability, offer.durability)
+        self.assertEqual(offer.depth, 8)
+
+    def test_default_and_mavros_fallback_unchanged(self):
+        from rclpy.qos import qos_profile_sensor_data
+
+        for topic, size in (("/main_camera/image_raw", None), ("/main_camera/image_raw", 0),
+                            ("/mavros/compat_probe", 1)):
+            with self.subTest(topic=topic, size=size):
+                profile = rospy._qos_for_subscriber(self.node, topic, size)
+                self.assertIs(profile, qos_profile_sensor_data)
 
 
 class LegacyNameTests(unittest.TestCase):

@@ -36,6 +36,8 @@ for path in ws/src/aruco_pose/src/aruco_components.cpp \
             ws/src/clover_bringup/tests/check_aruco_fps.py \
             ws/src/clover_compat/package.xml \
             ws/src/clover_compat/rospy/__init__.py \
+            ws/src/clover_compat/clover_compat_runtime/_runtime.py \
+            ws/src/clover_compat/tests/test_private_parameters.py \
             ws/src/clover_compat/clever/__init__.py \
             ws/src/clover_compat/clever/srv.py \
             ws/src/clover_compat/tests/check_private_names.py \
@@ -53,6 +55,17 @@ done
 find "$src/ws/src/clover_bringup/maps" -type f ! -name map.txt -delete
 test -f "$src/ws/src/clover_bringup/maps/map.txt"
 mkdir -p "$RUNNER_TEMP/deps"
+for license in BSD Apache; do
+  curl -fsS --retry 3 "https://raw.githubusercontent.com/ros-perception/vision_opencv/4.1.0/LICENSE-$license" \
+    -o "$RUNNER_TEMP/deps/LICENSE-$license"
+done
+(
+  cd "$RUNNER_TEMP/deps"
+  sha256sum --strict -c - <<'LICENSES'
+1b1e5ebcad699924203feced7205a4bbdf4f153d34065a19a8a4e107cf1e154b  LICENSE-BSD
+c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4  LICENSE-Apache
+LICENSES
+)
 cd "$src"
 cp --parents ws/src/*/package.xml "$RUNNER_TEMP/deps"
 cp tools/rmw-cyclonedds-backport/install-deb.sh "$RUNNER_TEMP/deps/"

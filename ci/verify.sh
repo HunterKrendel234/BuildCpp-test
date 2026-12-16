@@ -48,11 +48,14 @@ root = Path(sys.argv[1])
 import rospy
 import clever.srv
 import clover.srv
+import deprecated
+import image_geometry
+import wrapt
 from cv_bridge import CvBridge
 from image_geometry import PinholeCameraModel
 CvBridge()
 PinholeCameraModel()
-for mod in (rospy, clever.srv, clover.srv):
+for mod in (rospy, clever.srv, clover.srv, image_geometry, deprecated, wrapt):
     if not Path(mod.__file__).resolve().is_relative_to(root / "clover_compat"):
         raise RuntimeError("Compatibility module loaded from the wrong prefix")
 if clever.srv.GetTelemetry is not clover.srv.GetTelemetry:

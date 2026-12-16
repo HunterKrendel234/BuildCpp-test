@@ -79,6 +79,9 @@ def main():
     if not __debug__ or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("Run with assertions enabled in a loopback-only network namespace")
     # Include both an actual ROS namespace and a generated node suffix.
+    rospy.set_param("~time", False)
+    rospy.set_param("~/parallel", 1)
+    assert RUNTIME._node is None
     rclpy.init(args=["--ros-args", "-r", "__ns:=/compat_scope"])
     try:
         node = rospy.init_node("private_names", anonymous=True, disable_signals=True)
@@ -87,6 +90,35 @@ def main():
         with ExitStack() as cleanup:
             check_topics(node, prefix, cleanup)
             check_service(node, prefix, cleanup)
+        assert rospy.get_param(prefix + "/time") is False
+        assert rospy.get_param(prefix + "/parallel") == 1
+        rospy.delete_param("~parallel")
+        assert not rospy.has_param(prefix + "/parallel")
+        node.declare_parameter("gain", 7)
+        assert rospy.get_param("~gain") == 7
+        rospy.set_param("~/gain", 0)
+        assert rospy.get_param(prefix + "/gain") == 0
+        rospy.delete_param(prefix + "/gain")
+        assert rospy.get_param("~gain") == 7
+        RUNTIME.signal_shutdown()
+        RUNTIME._spin_thread.join(timeout=3.0)
+        assert not RUNTIME._spin_thread.is_alive()
+        assert RUNTIME._param_node is None
+        assert rospy.get_param("~time") is False
+        assert not rospy.has_param("~gain")
+    finally:
+        RUNTIME.shutdown()
+
+    assert RUNTIME._node is None
+    rospy.set_param("~initial", 1)
+    rospy.set_param("/second/initial", 2)
+    rclpy.init(args=[])
+    try:
+        node = rospy.init_node("second", disable_signals=True)
+        assert node.get_fully_qualified_name() == "/second"
+        assert not rospy.has_param("~time")
+        assert rospy.get_param("~initial") == 2
+        assert rospy.get_param(prefix + "/time") is False
     finally:
         RUNTIME.shutdown()
 

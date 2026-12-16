@@ -97,12 +97,14 @@ e8db3fc2034863acceff24efe4c3583308e6c62082ce905205c183ba329aac7c  src/clover_bri
 48bf53dbbb07317381637cc5edcab247909141df0657e57725629ea98f4a7760  src/clover_peripherals/clover_peripherals/selfcheck.py
 0962c8cfc7ebde48e54a13447a6d88ef42848351107ae4721e87ae99d75433c8  src/clover_peripherals/tests/test_selfcheck.py
 b1c2df3b3812b190eae4eb90e4009a4062e0cbc40d08e8141eac549597033055  src/clover_show/clover_show/client.py
-455a6091b3ee3daacd9cdfe23587a5c0571cff92fb9caeaa318498183d1d7ec7  src/clover_compat/rospy/__init__.py
+b1c4045d8fc9901c7d4b29d2f3a1b77c0616bae2d9cb0c1a0124b65d8dfc4930  src/clover_compat/rospy/__init__.py
+fddf26da3617c5a3cf0043e155a2d736738e76c941854fcdc66da720f97148e9  src/clover_compat/clover_compat_runtime/_runtime.py
+c704d1aadcf035db810b201bfefcff13f07ce36b29f0d858e99569be26f58720  src/clover_compat/tests/test_private_parameters.py
 4f0d721ce80863260b4a34ff541545b8b7f0399d77fb5287257e9e82b8a132c4  src/clover_compat/clever/__init__.py
 744dd7f153af2a0c3c4d2a4a0cc814f3635ca8463d7fa6d65089aeccbeebfb94  src/clover_compat/clever/srv.py
-6323973f4fe6516bd0002717f683ff944b29b111f86731b0d3e93a300be8b6e4  src/clover_compat/tests/check_private_names.py
+c1eecdcaf18a6ef7be270ea83184b1280896ae8475052b6e6185a447457190ad  src/clover_compat/tests/check_private_names.py
 8aefeda56a65a5e38a19572f7029ce97d91f9906dc77379004537f7d86b1f678  src/clover_compat/package.xml
-a8416c9db0d3f55f249e30855bf3b0b915ee5f261528999e20307e8f8568969b  src/clover_compat/tests/test_legacy_names.py
+1680db84930e366ec7a16e9e13aa7b5f343e1160826ac544d785f02ee3f2112d  src/clover_compat/tests/test_legacy_names.py
 HASHES
     stage "RC2 with diagnostic, rate and Python compatibility updates" colcon build --executor sequential \
         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
@@ -121,7 +123,9 @@ assert installed.read_bytes() == Path("src/clover_peripherals/clover_peripherals
 import rospy
 import clever.srv
 import clover.srv
-for module, relative in [(rospy, "rospy/__init__.py"), (clever.srv, "clever/srv.py")]:
+from clover_compat_runtime import _runtime
+for module, relative in [(rospy, "rospy/__init__.py"), (clever.srv, "clever/srv.py"),
+                         (_runtime, "clover_compat_runtime/_runtime.py")]:
     path = Path(module.__file__).resolve()
     assert path.is_relative_to(Path.cwd() / "install/clover_compat")
     assert path.read_bytes() == (Path("src/clover_compat") / relative).read_bytes()
@@ -181,6 +185,14 @@ PY
     reproduce '12.0 is not None' python3 -B -m unittest discover \
         -s /src/ws/src/clover_peripherals/tests -p test_selfcheck.py -k battery
     PYTHONPATH=/src/baseline/clover_compat reproduce "No module named 'clever'" python3 -B -c 'import clever.srv'
+    PYTHONPATH="/src/baseline/clover_compat:$PYTHONPATH" \
+        reproduce 'AssertionError: Private parameter did not resolve under the running node' \
+        python3 -B -m unittest discover -s /src/ws/src/clover_compat/tests \
+        -p test_private_parameters.py -k test_private_parameter_namespace
+    PYTHONPATH="/src/baseline/clover_compat:$PYTHONPATH" \
+        reproduce 'AssertionError: Camera queue_size ignored before publisher discovery' \
+        python3 -B -m unittest discover -s /src/ws/src/clover_compat/tests \
+        -p test_legacy_names.py -k test_camera_queue_before_discovery
     PYTHONPATH="/src/baseline/clover_compat:$PYTHONPATH" ROS_DOMAIN_ID=100 \
         reproduce 'AssertionError: ROS 1 private topic did not resolve under the running node' \
         python3 -B /src/ws/src/clover_compat/tests/check_private_names.py

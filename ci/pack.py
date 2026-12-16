@@ -2,12 +2,14 @@
 """Build or verify the isolated colcon prefixes of the RC2 bench update."""
 
 import hashlib
+import importlib.util
 import io
 import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -23,8 +25,13 @@ DEPS = (
     "libc6", "libstdc++6", "python3", "libopencv-dev", "libgeographiclib-dev",
     "ros-jazzy-rclcpp", "ros-jazzy-rclcpp-components", "ros-jazzy-rclpy",
     "ros-jazzy-cv-bridge", "ros-jazzy-image-geometry", "ros-jazzy-mavros", "ros-jazzy-mavros-msgs",
-    "ros-jazzy-cyclonedds", "ros-jazzy-rmw-cyclonedds-cpp",
+    "ros-jazzy-cyclonedds", "ros-jazzy-rmw-cyclonedds-cpp", "python3-deprecated", "python3-wrapt",
 )
+CAMERA_MODULES = {
+    "image_geometry": "ros-jazzy-image-geometry",
+    "deprecated": "python3-deprecated",
+    "wrapt": "python3-wrapt",
+}
 
 
 def require(condition, message):
@@ -56,7 +63,8 @@ def identity():
         "run_id": int(env["GITHUB_RUN_ID"]), "run_attempt": int(env["GITHUB_RUN_ATTEMPT"]),
         "architecture": "arm64", "os": "Ubuntu 24.04", "ros": "jazzy",
         "build_type": "Release", "dependencies": dependencies,
-        "base": "CloverOS 1.9.1-rc2 with matching ABI and existing drivers. Camera examples also require cv_bridge and image_geometry.",
+        "base": "CloverOS 1.9.1-rc2 with matching ABI, cv_bridge, OpenCV, NumPy and existing drivers. "
+                "The clover_compat prefix includes the Python runtime of image_geometry, deprecated and wrapt.",
         "base_sha": "0bea67c2a5d84004eafb64fa09370d3c4a4d082c",
         "simulation_only": True, "archive": ARCHIVE,
     }
@@ -126,10 +134,41 @@ def portable(path, data):
     return data
 
 
+def camera_dependencies(prefix, *, verify=False):
+    """Include just the Python camera dependencies missing from stock RC2."""
+    site = prefix / "lib/python3.12/site-packages"
+    require((site / "rospy/__init__.py").is_file(), "Missing Python installation")
+    notices = prefix / "share/clover_compat/third_party"
+    files = {}
+    for module, package in CAMERA_MODULES.items():
+        spec = importlib.util.find_spec(module)
+        require(spec and spec.origin, f"Missing {module}")
+        source = Path(spec.origin).parent
+        owned = set(subprocess.check_output(["dpkg-query", "-L", package], text=True).splitlines())
+        require(str(source / "__init__.py") in owned, f"Unexpected Python source for {module}")
+        for item in source.iterdir():
+            if item.suffix not in {".py", ".so"}:
+                continue
+            require(item.is_file() and not item.is_symlink() and str(item) in owned, "Unexpected module file")
+            files[site / module / item.name] = item
+        copyright_path = Path("/usr/share/doc") / package / "copyright"
+        if module != "image_geometry":
+            files[notices / module / "copyright"] = copyright_path
+    for name in ("LICENSE-Apache", "LICENSE-BSD"):
+        files[notices / "image_geometry" / name] = Path("/deps") / name
+    for target, original in files.items():
+        if not verify:
+            require(not target.exists(), "Camera overlay collision")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(original, target)
+        require(target.is_file() and digest(target) == digest(original), "Camera dependency mismatch")
+
+
 def pack():
     manifest = identity()
     require(Path.cwd() == Path("/src/ws") and not any(OUT.iterdir()), "Check build root and output")
     install = Path.cwd() / "install"
+    camera_dependencies(install / "clover_compat")
     packages = {}
     with tarfile.open(OUT / ARCHIVE, "w:gz") as archive:
         for name in PACKAGES:
@@ -172,7 +211,8 @@ def pack():
         "battery freshness, Flow, vision timing and simulated OFFBOARD. "
         "Publication also requires loading the relocated components in a fresh container.\n\n"
         "The experimental Show transport is tested separately and excluded from this overlay. "
-        "Camera examples need the ROS 2 Jazzy cv_bridge and image_geometry dependencies. "
+        "The camera Python modules in the compatibility prefix are checked against the installed distribution. "
+        "Stock ROS 2 Jazzy cv_bridge, python3-opencv and python3-numpy are required. "
         "Simulation only. No real sensors, estimator fusion, Show GUI or flight validated. "
         "A rejected command can leave the prior goal active. "
         "A caller timeout cannot recall a request already delivered to the server.\n"
@@ -219,6 +259,7 @@ def verify(root):
                 counts[path.parts[0]] += 1
             seen.add(path)
         archive.extractall(root, filter="data")
+    camera_dependencies(root / "clover_compat", verify=True)
     for path in seen:
         item = root / path
         if item.is_symlink():

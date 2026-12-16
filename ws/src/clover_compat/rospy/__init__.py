@@ -444,7 +444,16 @@ def _qos_for_subscriber(node: Any, topic: str, queue_size: int | None):
             durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
     if topic.startswith(_SENSOR_DATA_PREFIXES):
-        return qos_profile_sensor_data
+        # The broad MAVROS prefix also covers control topics. Keep its fallback
+        # unchanged. Known MAVROS sensors already use _FLIGHT_SENSOR_TOPICS.
+        if not queue_size or topic.startswith("/mavros/"):
+            return qos_profile_sensor_data
+        return QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=depth,
+            reliability=qos_profile_sensor_data.reliability,
+            durability=qos_profile_sensor_data.durability,
+        )
     return QoSProfile(
         history=HistoryPolicy.KEEP_LAST,
         depth=depth,
