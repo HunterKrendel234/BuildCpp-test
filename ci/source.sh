@@ -16,6 +16,9 @@ mkdir "$src" "$RUNNER_TEMP/out"
 git -C "$db" archive "$upstream" -- ws/src system/bin system/clover-growroot system/clover-show \
   system/clover-wifi-manager.py system/etc/clover/autocalib.yaml 'image_builder/*.sh' \
   tools/rmw-cyclonedds-backport .github/workflows/build-image.yml | tar -xf - -C "$src"
+mkdir "$src/baseline"
+cp -r "$src/ws/src/aruco_pose" "$src/ws/src/clover_peripherals" "$src/baseline/"
+install -m 0644 LICENSE "$src/LICENSE"
 for path in ws/src/aruco_pose/src/aruco_components.cpp \
             ws/src/clover_peripherals/clover_peripherals/selfcheck.py \
             ws/src/clover_peripherals/tests/test_selfcheck.py; do

@@ -29,12 +29,14 @@ for raw in open(sys.argv[1], errors="replace"):
     if re.fullmatch(r"(?:Summary: )?\d+ tests?, \d+ errors?, \d+ failures?, \d+ skipped"
                     r"|Ran \d+ tests? in [0-9.]+s", line):
         print(line)
+    if re.fullmatch(r"max_fps=[0-9]+, debug_fps=[0-9]+, measured [0-9.]+ and [0-9.]+ Hz", line):
+        print(line)
     if not failure:
         continue
     frame = re.search(r'File "(?:[^"]*/)?([\w.-]+\.py)", line (\d+)', line)
     if frame:
         diagnostics.append(f"{frame[1]} at line {frame[2]}")
-    elif re.search(r"error|failed|failure|^fail:|exception|SC\d{4}|undefined reference|not found|killed",
+    elif re.search(r"error|failed|failure|^fail:|exception|SC\d{4}|undefined reference|not found|killed|expected|invalid",
                    line, re.I):
         if not re.search(r"\d+(?:\.\d+){3}|(?:[0-9a-f]{1,4}:){3}|://|@|/home/|password|token|"
                          r"ssh|secret|credential|github_pat_|gh[pousr]_|private.key|psk|ssid", line, re.I):
@@ -84,13 +86,48 @@ export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID=57
 export CYCLONEDDS_URI="file://$PWD/install/clover_bringup/share/clover_bringup/config/cyclonedds.xml"
 test -f "${CYCLONEDDS_URI#file://}"
 
+# Prove the new tests catch the intended failure on the unmodified RC2.
+# Only the old detector needs a second build. Its C++ dependencies are unchanged.
+(
+    cd "$(mktemp -d)"
+    stage "RC2 detector control" colcon build --base-paths /src/baseline/aruco_pose \
+        --cmake-args -DCMAKE_BUILD_TYPE=Release
+    # shellcheck disable=SC1091
+    source install/local_setup.bash
+    export PYTHONPATH="/src/baseline/clover_peripherals:$PYTHONPATH"
+    python3 -B - <<'PY'
+from ament_index_python.packages import get_package_prefix
+from clover_peripherals import selfcheck
+from pathlib import Path
+assert Path(get_package_prefix("aruco_pose")) == Path.cwd() / "install/aruco_pose"
+assert selfcheck.__file__.startswith("/src/baseline/")
+PY
+    reproduce() {
+        local expected=$1
+        shift
+        if stage "Reproduce RC2: $expected" "$@"; then
+            echo "Regression was not reproduced"
+            exit 1
+        fi
+        grep -Fq "$expected" "$logfile" || exit 1
+    }
+    reproduce '12.0 is not None' python3 -B -m unittest discover \
+        -s /src/ws/src/clover_peripherals/tests -p test_selfcheck.py -k battery
+    ROS_DOMAIN_ID=66 reproduce 'Lost first image before matching CameraInfo' python3 -B /ci/check_fps.py
+    ROS_DOMAIN_ID=67 reproduce 'cadence mismatch at 30 Hz' python3 -B /ci/check_fps.py --cadence-only
+    ROS_DOMAIN_ID=68 reproduce 'Published a contradictory map frame' python3 -B /ci/check_geometry.py
+)
+
 failed=0
 stage "colcon test" colcon test --executor sequential --return-code-on-test-failure \
     --event-handlers console_direct+ || failed=1
 stage "colcon test-result" colcon test-result --verbose || failed=1
 # Verify discovery explicitly across different colcon Python test backends.
 for package in clover_bringup clover_compat clover_peripherals clover_show clover_web; do
-    stage "$package unit tests" python3 -B -m unittest discover -s "src/$package/tests" || failed=1
+    # The Show mocks intentionally remove ament lookup to test the source fallback.
+    # Exercise it from the package tree. The installed client runs in check_offboard.
+    PYTHONPATH="$PWD/src/$package:$PYTHONPATH" stage "$package unit tests" \
+        python3 -B -m unittest discover -s "src/$package/tests" || failed=1
     if ! grep -Eq '^Ran [1-9][0-9]* tests? in ' "$logfile" || grep -q '^OK (skipped=' "$logfile"; then
         echo "Missing or skipped tests in $package"
         failed=1
@@ -104,8 +141,10 @@ ROS_DOMAIN_ID=60 stage "camera" python3 -B "$tests/check_camera.py" || failed=1
 ROS_DOMAIN_ID=61 stage "MAVROS loopback" python3 -B "$tests/check_graph.py" --mavros || failed=1
 ROS_DOMAIN_ID=62 stage "OFFBOARD and Show" python3 -B "$tests/check_offboard.py" || failed=1
 ROS_DOMAIN_ID=63 stage "vision clock" python3 -B "$tests/check_vision_clock.py" || failed=1
-if [[ -f /ci/check_fps.py ]]; then
-    ROS_DOMAIN_ID=71 stage "detector cadence" python3 -B /ci/check_fps.py || failed=1
-fi
+ROS_DOMAIN_ID=71 stage "detector cadence and first frame" python3 -B /ci/check_fps.py || failed=1
+ROS_DOMAIN_ID=72 stage "map consistency and recovery" python3 -B /ci/check_geometry.py || failed=1
 test "$failed" -eq 0
+for package in clover_msgs clover_core aruco_pose clover_peripherals; do
+    install -m 0644 /src/LICENSE "install/$package/share/$package/LICENSE"
+done
 stage "package RC2 update" python3 -B /ci/pack.py
