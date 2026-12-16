@@ -1,4 +1,4 @@
-"""Exercise conflicting IDs and post-alignment depth on an isolated synthetic map."""
+"""Exercise conflicting IDs, tilt and IMU timing on an isolated synthetic map."""
 
 from contextlib import ExitStack
 import math
@@ -13,7 +13,7 @@ from geometry_msgs.msg import PoseWithCovarianceStamped, TransformStamped
 import numpy as np
 import rclpy
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import CameraInfo
+from sensor_msgs.msg import CameraInfo, Imu
 from tf2_msgs.msg import TFMessage
 from tf2_ros import StaticTransformBroadcaster
 
@@ -121,7 +121,98 @@ def check_tilt(node, info, send, poses, transforms):
         f"(pose {sorted(rejected.intersection(poses))}, TF {sorted(rejected.intersection(transforms))})")
 
 
-def check_geometry(node, *, tilt=False):
+def check_imu(node, send, poses, transforms):
+    # No map TF exists. The only extrinsic is camera_from_body = Rx(pi).
+    # With ENU_from_body = Rx(roll), the aligned result is Rx(pi - roll).
+    extrinsic = TransformStamped()
+    extrinsic.header.frame_id = CAMERA
+    extrinsic.child_frame_id = "base_link"
+    extrinsic.transform.rotation.x = 1.0
+    extrinsic.transform.rotation.w = 0.0
+    broadcaster = StaticTransformBroadcaster(node)
+    imu = node.create_publisher(Imu, "/geometry_test/imu", qos_profile_sensor_data)
+    spin_until(node, lambda: imu.get_subscription_count() and node.count_subscribers("/tf_static"),
+               "Missing map IMU or static TF listener")
+    broadcaster.sendTransform(extrinsic)
+    spin_for(node, 0.2)
+
+    def sample(sec, offset_ms, roll, *, valid=True):
+        msg = Imu()
+        msg.header.frame_id = "base_link"
+        stamp = msg.header.stamp
+        stamp.sec, stamp.nanosec = divmod(sec * 10**9 + offset_ms * 10**6, 10**9)
+        half = math.radians(roll) / 2
+        msg.orientation.x, msg.orientation.w = math.sin(half), math.cos(half)
+        msg.orientation_covariance[0] = 0.001 if valid else -1.0
+        imu.publish(msg)
+        # Allow the depth-one reader to process each IMU before the next arrives.
+        spin_for(node, 0.06)
+
+    def frame(sec, roll):
+        send(sec, VISIBLE)
+        spin_until(node, lambda: sec in poses and sec in transforms, f"Missing IMU test frame {sec}")
+        pose, tf = poses[sec], transforms[sec]
+        rotations = []
+        for pos, rot in ((pose.position, pose.orientation), (tf.translation, tf.rotation)):
+            np.testing.assert_allclose([pos.x, pos.y, pos.z], [0., 0., HEIGHT], atol=1e-4)
+            q = np.array([rot.x, rot.y, rot.z, rot.w])
+            rotations.append(q if rot.x >= 0 else -q)
+        if sec == 41 and np.allclose(rotations, [1., 0., 0., 0.], atol=1e-4):
+            raise AssertionError("Delayed markers lost the capture-time IMU on both outputs")
+        half = math.radians(roll) / 2
+        expected = [math.cos(half), 0., 0., math.sin(half)]
+        np.testing.assert_allclose(rotations, [expected, expected], atol=1e-4, err_msg=f"Frame {sec}")
+
+    sample(40, 0, 17)
+    frame(40, 17)  # Verify the extrinsic and the correction path before testing delay.
+    sample(41, -15, -24)
+    sample(41, 180, 32)
+    frame(41, -24)
+
+    # The nearest usable measurement can lie on either side of the capture.
+    sample(42, -30, 19)
+    sample(42, 8, -14)
+    sample(42, 70, 31)
+    frame(42, -14)
+    sample(43, -5, 11)
+    sample(43, 65, -19)
+    frame(43, 11)
+    sample(44, -101, 20)
+    sample(44, 101, -15)
+    frame(44, 0)  # Outside the window, retain raw PnP.
+    sample(45, 100, 22)
+    frame(45, 22)
+
+    # A clock rollback invalidates a near-perfect match from the old timeline.
+    sample(46, 2, 27)
+    sample(46, -250, -15)
+    frame(46, 0)
+    sample(47, 5, -14)
+    frame(47, -14)
+    # Unavailable orientation also invalidates earlier samples until recovery.
+    sample(48, -6, 26)
+    sample(48, 1, 14, valid=False)
+    frame(48, 0)
+    sample(49, -4, 10)
+    frame(49, 10)
+
+    # A matching capture expires from the bounded history even when its own
+    # offset is zero. Test the time limit separately from the sample count.
+    sample(50, 0, 15)
+    sample(50, 400, 35)
+    frame(50, 15)
+    sample(51, 0, 15)
+    sample(51, 401, 35)
+    frame(51, 0)
+    sample(52, 0, 15)
+    for offset in range(120, 390, 7):
+        sample(52, offset, 35)
+    frame(52, 0)
+    sample(53, 0, -18)
+    frame(53, -18)
+
+
+def check_geometry(node, *, tilt=False, imu=False):
     qos = qos_profile_sensor_data
     calibration = node.create_publisher(CameraInfo, "/geometry_test/info", qos)
     detections = node.create_publisher(MarkerArray, "/geometry_test/markers", qos)
@@ -161,6 +252,9 @@ def check_geometry(node, *, tilt=False):
     if tilt:
         check_tilt(node, info, send, poses, transforms)
         return
+    if imu:
+        check_imu(node, send, poses, transforms)
+        return
 
     def valid(seq, ids):
         send(seq, ids)
@@ -189,6 +283,9 @@ def check_geometry(node, *, tilt=False):
 def main():
     if not __debug__ or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("Run with assertions enabled in a loopback-only network namespace")
+    if sys.argv[1:] not in ([], ["--tilt-only"], ["--imu-only"]):
+        raise SystemExit("usage: check_geometry.py [--tilt-only | --imu-only]")
+    imu = "--imu-only" in sys.argv
     check_fixture()
     rclpy.init(args=[])
     with ExitStack() as cleanup:
@@ -198,11 +295,14 @@ def main():
         board = Path(cleanup.enter_context(TemporaryDirectory())) / "synthetic.txt"
         board.write_text("".join(f"{i} {SIDE} {x} {y} 0 0 0 0\n" for i, (x, y) in CENTERS.items()))
         load = component_container(node, cleanup, "test_geometry")
+        remaps = ["/aruco_map/pose:=/geometry_test/pose"]
+        if imu:
+            remaps.append("/mavros/imu/data:=/geometry_test/imu")
         load("aruco_pose", "ArucoMapNode", {
-            "map": str(board), "frame_id": BOARD, "known_vertical": VERTICAL,
+            "map": str(board), "frame_id": BOARD, "known_vertical": "map" if imu else VERTICAL,
             "camera_info_topic": "/geometry_test/info", "markers_topic": "/geometry_test/markers",
-        }, intra_process=True, remaps=["/aruco_map/pose:=/geometry_test/pose"])
-        check_geometry(node, tilt="--tilt-only" in sys.argv)
+        }, intra_process=True, remaps=remaps)
+        check_geometry(node, tilt="--tilt-only" in sys.argv, imu=imu)
 
 
 if __name__ == "__main__":

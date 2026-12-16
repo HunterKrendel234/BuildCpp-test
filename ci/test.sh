@@ -118,6 +118,8 @@ PY
     ROS_DOMAIN_ID=68 reproduce 'Published a contradictory map frame' python3 -B /ci/check_geometry.py
     ROS_DOMAIN_ID=69 reproduce 'AssertionError: Published a corner behind the camera after tilt correction' \
         python3 -B /ci/check_geometry.py --tilt-only
+    ROS_DOMAIN_ID=70 reproduce 'AssertionError: Delayed markers lost the capture-time IMU on both outputs' \
+        python3 -B /ci/check_geometry.py --imu-only
 )
 
 failed=0
@@ -146,6 +148,7 @@ ROS_DOMAIN_ID=63 stage "vision clock" python3 -B "$tests/check_vision_clock.py" 
 ROS_DOMAIN_ID=71 stage "detector cadence and first frame" python3 -B /ci/check_fps.py || failed=1
 ROS_DOMAIN_ID=72 stage "map consistency and recovery" python3 -B /ci/check_geometry.py || failed=1
 ROS_DOMAIN_ID=74 stage "corner depth after tilt correction" python3 -B /ci/check_geometry.py --tilt-only || failed=1
+ROS_DOMAIN_ID=75 stage "capture-time IMU and reset" python3 -B /ci/check_geometry.py --imu-only || failed=1
 test "$failed" -eq 0
 for package in clover_msgs clover_core aruco_pose clover_peripherals; do
     install -m 0644 /src/LICENSE "install/$package/share/$package/LICENSE"

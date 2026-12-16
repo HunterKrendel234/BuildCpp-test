@@ -2,6 +2,8 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -667,7 +669,7 @@ public:
     if (known_vertical_ == "map") {
       imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
         "/mavros/imu/data", qos,
-        [this](sensor_msgs::msg::Imu::ConstSharedPtr message) { imu_ = std::move(message); });
+        [this](sensor_msgs::msg::Imu::ConstSharedPtr message) { remember_orientation(*message); });
     }
     transform_broadcaster_ = std::make_shared<tf2_ros::TransformBroadcaster>(this);
     static_transform_broadcaster_ =
@@ -872,6 +874,55 @@ private:
     static_transform_broadcaster_->sendTransform(marker_transforms);
   }
 
+  // Detection can finish after several newer IMU messages. Keep only the
+  // orientations needed to match the capture stamp, in the same callback
+  // group as the marker subscription. Never mix frames or clock epochs.
+  struct Orientation
+  {
+    std::int64_t ns;
+    tf2::Quaternion enu_from_body;
+  };
+
+  void remember_orientation(const sensor_msgs::msg::Imu & message)
+  {
+    const auto & h = message.header;
+    tf2::Quaternion q;
+    tf2::fromMsg(message.orientation, q);
+    if (h.frame_id.empty() || h.stamp.sec < 0 || h.stamp.nanosec >= 1000000000U ||
+      (h.stamp.sec == 0 && h.stamp.nanosec == 0) || message.orientation_covariance[0] == -1.0 ||
+      !std::isfinite(q.length2()) || q.length2() <= 0.0)
+    {
+      orientations_.clear();
+      return;
+    }
+    const auto ns = rclcpp::Time(h.stamp).nanoseconds();
+    if (imu_frame_ != h.frame_id || (!orientations_.empty() && ns < orientations_.back().ns)) {
+      orientations_.clear();
+      imu_frame_ = h.frame_id;
+    }
+    if (!orientations_.empty() && orientations_.back().ns == ns) {
+      orientations_.pop_back();
+    }
+    orientations_.push_back({ns, q.normalized()});
+    while (orientations_.size() > 32 || ns - orientations_.front().ns > 400000000) {
+      orientations_.pop_front();
+    }
+  }
+
+  const Orientation * nearest_orientation(std::int64_t stamp_ns) const
+  {
+    const Orientation * best = nullptr;
+    std::int64_t tolerance_ns = 100000000;  // Original 100 ms limit on either side.
+    for (const auto & sample : orientations_) {
+      const auto delta = std::abs(stamp_ns - sample.ns);
+      if (delta <= tolerance_ns) {
+        best = &sample;
+        tolerance_ns = delta;
+      }
+    }
+    return best;
+  }
+
   std::optional<geometry_msgs::msg::Quaternion> find_vertical(
     const std::string & camera_frame, const rclcpp::Time & stamp)
   {
@@ -882,21 +933,14 @@ private:
       if (tf_buffer_.canTransform(camera_frame, known_vertical_, stamp)) {
         return tf_buffer_.lookupTransform(camera_frame, known_vertical_, stamp).transform.rotation;
       }
-      if (imu_ && imu_->orientation_covariance[0] != -1.0 && !imu_->header.frame_id.empty()) {
-        const rclcpp::Time imu_stamp(imu_->header.stamp, stamp.get_clock_type());
-        tf2::Quaternion enu_from_body;
-        tf2::fromMsg(imu_->orientation, enu_from_body);
-        const double norm = enu_from_body.length2();
-        if (std::abs((stamp - imu_stamp).seconds()) <= 0.1 && std::isfinite(norm) && norm > 0.0 &&
-          tf_buffer_.canTransform(camera_frame, imu_->header.frame_id, tf2::TimePointZero))
-        {
-          const auto extrinsic = tf_buffer_.lookupTransform(
-            camera_frame, imu_->header.frame_id, tf2::TimePointZero);
-          tf2::Quaternion camera_from_body;
-          tf2::fromMsg(extrinsic.transform.rotation, camera_from_body);
-          // MAVROS reports the body orientation in ENU, even when local XY is invalid.
-          return tf2::toMsg(camera_from_body * enu_from_body.normalized().inverse());
-        }
+      const auto * sample = nearest_orientation(stamp.nanoseconds());
+      if (sample && tf_buffer_.canTransform(camera_frame, imu_frame_, tf2::TimePointZero)) {
+        const auto extrinsic = tf_buffer_.lookupTransform(
+          camera_frame, imu_frame_, tf2::TimePointZero);
+        tf2::Quaternion camera_from_body;
+        tf2::fromMsg(extrinsic.transform.rotation, camera_from_body);
+        // MAVROS reports the body orientation in ENU even without local XY.
+        return tf2::toMsg(camera_from_body * sample->enu_from_body.inverse());
       }
       if (tf_buffer_.canTransform(camera_frame, known_vertical_, tf2::TimePointZero)) {
         const auto latest = tf_buffer_.lookupTransform(camera_frame, known_vertical_, tf2::TimePointZero);
@@ -1053,7 +1097,8 @@ private:
   }
 
   std::string map_file_, frame_id_, markers_parent_frame_, marker_child_prefix_;
-  sensor_msgs::msg::Imu::ConstSharedPtr imu_;
+  std::string imu_frame_;
+  std::deque<Orientation> orientations_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   std::string known_vertical_;
   std::string camera_info_topic_, markers_topic_;
