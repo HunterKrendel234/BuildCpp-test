@@ -28,6 +28,7 @@ curl -fsS --retry 3 "https://raw.githubusercontent.com/HunterKrendel234/BuildCpp
 echo "bbb3829a98dd6911948e5cab6f2b881ec1503f3f0e8ef2a8b10523bf2e134910  $old" | sha256sum --strict --status -c -
 install -m 0644 LICENSE "$src/LICENSE"
 for path in ws/src/aruco_pose/src/aruco_components.cpp \
+            ws/src/clover_bringup/tests/check_aruco_fps.py \
             ws/src/clover_peripherals/clover_peripherals/selfcheck.py \
             ws/src/clover_peripherals/tests/test_selfcheck.py; do
   if [[ -f $path ]]; then

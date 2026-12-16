@@ -78,7 +78,7 @@ source /opt/ros/jazzy/setup.bash
 cd ws
 export CFLAGS="-ffile-prefix-map=/src/=./" CXXFLAGS="-ffile-prefix-map=/src/=./"
 export CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2
-# Construct a clean RC2 workspace with exactly the reviewed diagnostic pair.
+# Construct a clean RC2 workspace with only the reviewed diagnostic and rate updates.
 # No experimental prefix has been sourced here. The production overlay is
 # built and tested separately below, including all camera regressions.
 transfer="$(mktemp -d)/ws"
@@ -87,13 +87,14 @@ cp -R /src/system "$transfer/../system"
 (
     cd "$transfer"
     cp -R /src/ws/src .
-    cp /src/baseline/aruco_pose/src/aruco_components.cpp src/aruco_pose/src/
+    cp /ci/candidate/aruco_components.cpp src/aruco_pose/src/
     sha256sum --strict -c - <<'HASHES'
-7771ae014a021a2cb2567ee0b3e2cc33d9bc4ec24e7d5a85cbff07360591a3d9  src/aruco_pose/src/aruco_components.cpp
+c7060dc1e261666401f51b37d37b53659fbaac5773148c92b2b5bf3011e9ffd2  src/aruco_pose/src/aruco_components.cpp
+e8db3fc2034863acceff24efe4c3583308e6c62082ce905205c183ba329aac7c  src/clover_bringup/tests/check_aruco_fps.py
 48bf53dbbb07317381637cc5edcab247909141df0657e57725629ea98f4a7760  src/clover_peripherals/clover_peripherals/selfcheck.py
 0962c8cfc7ebde48e54a13447a6d88ef42848351107ae4721e87ae99d75433c8  src/clover_peripherals/tests/test_selfcheck.py
 HASHES
-    stage "RC2 with diagnostic pair only" colcon build --executor sequential \
+    stage "RC2 with diagnostic and rate updates" colcon build --executor sequential \
         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
     source install/setup.bash
     export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID=81
@@ -117,6 +118,8 @@ PY
         if grep -q '^OK (skipped=' "$logfile"; then exit 1; fi
     done
     tests=src/clover_bringup/tests
+    ROS_DOMAIN_ID=97 stage "Isolated live detector rates" python3 -B "$tests/check_aruco_fps.py"
+    ROS_DOMAIN_ID=98 stage "Isolated camera" python3 -B "$tests/check_camera.py"
     ROS_DOMAIN_ID=82 stage "Isolated RC2 graph" python3 -B "$tests/check_graph.py"
     ROS_DOMAIN_ID=83 stage "Isolated RC2 covariance" python3 -B "$tests/check_graph.py" --pose-cov
     ROS_DOMAIN_ID=84 stage "Isolated RC2 MAVROS" python3 -B "$tests/check_graph.py" --mavros
@@ -132,9 +135,11 @@ export CYCLONEDDS_URI="file://$PWD/install/clover_bringup/share/clover_bringup/c
 test -f "${CYCLONEDDS_URI#file://}"
 
 # Prove the new tests catch the intended failure on the unmodified RC2.
-# Reuse the stock detector from the isolated workspace.
+# Build a separate unmodified detector for the negative controls.
 (
-    cd "$transfer"
+    cd "$(mktemp -d)"
+    stage "Stock RC2 detector control" colcon build --base-paths /src/baseline/aruco_pose \
+        --cmake-args -DCMAKE_BUILD_TYPE=Release
     # shellcheck disable=SC1091
     source install/local_setup.bash
     export PYTHONPATH="/src/baseline/clover_peripherals:$PYTHONPATH"
@@ -157,7 +162,7 @@ PY
     reproduce '12.0 is not None' python3 -B -m unittest discover \
         -s /src/ws/src/clover_peripherals/tests -p test_selfcheck.py -k battery
     ROS_DOMAIN_ID=66 reproduce 'Lost first image before matching CameraInfo' python3 -B /ci/check_fps.py
-    ROS_DOMAIN_ID=67 reproduce 'cadence mismatch at 30 Hz' python3 -B /ci/check_fps.py --cadence-only
+    ROS_DOMAIN_ID=67 reproduce 'cadence mismatch at 30 Hz' python3 -B /src/ws/src/clover_bringup/tests/check_aruco_fps.py
     ROS_DOMAIN_ID=68 reproduce 'Published a contradictory map frame' python3 -B /ci/check_geometry.py
     ROS_DOMAIN_ID=69 reproduce 'AssertionError: Published a corner behind the camera after tilt correction' \
         python3 -B /ci/check_geometry.py --tilt-only
