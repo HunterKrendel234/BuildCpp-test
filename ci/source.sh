@@ -25,6 +25,23 @@ transport="$src/ws/src/clover_show/clover_show/client.py"
 echo "b1c2df3b3812b190eae4eb90e4009a4062e0cbc40d08e8141eac549597033055  $transport" | sha256sum --strict -c -
 patch --batch --forward --fuzz=0 "$transport" < ci/show-transport.patch
 echo "d35c3542338d247cca471a35e7e9b17fe4859565076ca3c8371cfa46be508078  $transport" | sha256sum --strict -c -
+mkdir "$src/show-before-disconnect"
+cp -r "$src/ws/src/clover_show/"{clover_show,config} "$src/show-before-disconnect/"
+patch --batch --forward --fuzz=0 "$transport" < ci/show-disconnect.patch
+echo "eb36261d35262c9fa73904c311be50da1b4a58cce52b6137b169bc9ecc7503ae  $transport" | sha256sum --strict -c -
+# Use only hash-pinned public examples in the disposable test environment.
+mkdir "$src/examples024"
+(
+  cd "$src/examples024"
+  for sample in flight.py flight_marker.py navigate_wait.py; do
+    curl -fsS --retry 3 "https://raw.githubusercontent.com/CopterExpress/clover/v0.24/clover/examples/$sample" -o "$sample"
+  done
+  sha256sum --strict --status -c - <<'SAMPLES'
+309fd36f8472d55a5b9176d124c27cf690775556eae1c2b31cce496c9f2cf67d  flight.py
+f00e4725799a8dba6c8888123e11a7e509b88aa84b34d66d664a43df0b27e4eb  flight_marker.py
+a9ac34628f285ceb73d55b69bfe53a9fd53e6ff068820a85952c5ee40f7e6390  navigate_wait.py
+SAMPLES
+)
 mkdir "$src/previous"
 cp -r "$src/baseline/aruco_pose" "$src/previous/"
 previous=d187b5bb5e45283cf84266739223369004269137
@@ -35,6 +52,7 @@ echo "bbb3829a98dd6911948e5cab6f2b881ec1503f3f0e8ef2a8b10523bf2e134910  $old" | 
 install -m 0644 LICENSE "$src/LICENSE"
 for path in ws/src/aruco_pose/src/aruco_components.cpp \
             ws/src/clover_bringup/tests/check_aruco_fps.py \
+            ws/src/clover_bringup/tests/check_aruco_start.py \
             ws/src/clover_bringup/tests/check_vpe_alignment.py \
             ws/src/clover_core/src/vpe_publisher_node.cpp \
             ws/src/clover_compat/package.xml \

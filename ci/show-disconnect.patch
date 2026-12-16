@@ -1,0 +1,22 @@
+--- a/ws/src/clover_show/clover_show/client.py
++++ b/ws/src/clover_show/clover_show/client.py
+@@ -793,3 +793,9 @@
+                     for header, content in decoder.feed(data):
++                        # A send failure can invalidate a stream while decoded
++                        # requests are still buffered. Recheck before dispatch.
++                        with self._connection:
++                            if sock is not self.server_socket or not self._running():
++                                break
++                            session = self.session
+                         try:
+-                            self._process_message(header, content)
++                            self._process_message(header, content, session=session)
+@@ -870 +876,2 @@
+-    def _process_message(self, header: dict[str, Any], content: Any) -> None:
++    def _process_message(self, header: dict[str, Any], content: Any,
++                         *, session: int | None = None) -> None:
+@@ -887,2 +894,4 @@
+         with self._send_lock, self._connection:
++            if session is not None and (session != self.session or not self.connected or not self._running()):
++                return
+             self._revision += 1

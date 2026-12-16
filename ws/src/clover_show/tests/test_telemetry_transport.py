@@ -113,6 +113,30 @@ class TelemetryTransportTests(unittest.TestCase):
         self.assertTrue(self.stream.closed.is_set())
         self.assertTrue(self.stream.outgoing.empty())
 
+    def test_disconnect_discards_buffered_request(self):
+        self.node.config.set("TELEMETRY", "transmit", False)
+        second = MemoryStream()
+        # Both requests arrive in a single recv. The first reply closes this stream.
+        self.stream.incoming.put(create_request("id", "first") + create_request("id", "buffered"))
+        with patch.object(self.network, "_request", wraps=self.network._request) as dispatch, \
+                patch.object(self.stream, "sendall", side_effect=OSError("Synthetic write failure")) as send:
+            self.start(second)
+            # The same reader can reach the next recv only after leaving the old batch.
+            self.assertTrue(second.reading.wait(2.0), "Reader did not reconnect")
+            self.assertTrue(self.stream.closed.is_set())
+            ids = [call.args[1]["request_id"] for call in dispatch.call_args_list]
+            if "buffered" in ids:
+                self.fail("Reader dispatched a buffered request after disconnect")
+            self.assertEqual(ids, ["first"])
+            send.assert_called_once()
+            (reply,) = StreamDecoder().feed(send.call_args.args[0])
+            self.assertEqual((reply[0]["message-type"], reply[0]["request_id"]), ("response", "first"))
+
+            second.incoming.put(create_request("id", "fresh"))
+            _, header, content = second.outgoing.get(timeout=2.0)
+            self.assertEqual((header["requested_value"], header["request_id"]), ("id", "fresh"))
+            self.assertEqual(content, {"value": "synthetic"})
+
     def test_explicit_telemetry_supersedes_a_sample_being_encoded(self):
         samples = count(1)
         self.node.telemetry = lambda: {"sample": next(samples)}

@@ -92,15 +92,14 @@ cp -R /src/system "$transfer/../system"
     cp /ci/candidate/aruco_components.cpp src/aruco_pose/src/
     cp /src/baseline/vpe_publisher_node.cpp src/clover_core/src/
     rm src/clover_bringup/tests/check_vpe_alignment.py
-    # Keep the new transport in the experimental suite until reviewed separately.
-    cp /src/baseline/clover_show/clover_show/client.py src/clover_show/clover_show/
-    rm src/clover_show/tests/test_telemetry_transport.py
     sha256sum --strict -c - <<'HASHES'
-c7060dc1e261666401f51b37d37b53659fbaac5773148c92b2b5bf3011e9ffd2  src/aruco_pose/src/aruco_components.cpp
+69e0a2541b3f29027391a8edc712fa0d6619ca99a9d09891d8ae3b66ed904802  src/aruco_pose/src/aruco_components.cpp
+028dde75945143c6ae463b0357c2cffe07ba0c46f724a60c9bf9ca7a4671c567  src/clover_bringup/tests/check_aruco_start.py
 e8db3fc2034863acceff24efe4c3583308e6c62082ce905205c183ba329aac7c  src/clover_bringup/tests/check_aruco_fps.py
 48bf53dbbb07317381637cc5edcab247909141df0657e57725629ea98f4a7760  src/clover_peripherals/clover_peripherals/selfcheck.py
 0962c8cfc7ebde48e54a13447a6d88ef42848351107ae4721e87ae99d75433c8  src/clover_peripherals/tests/test_selfcheck.py
-b1c2df3b3812b190eae4eb90e4009a4062e0cbc40d08e8141eac549597033055  src/clover_show/clover_show/client.py
+eb36261d35262c9fa73904c311be50da1b4a58cce52b6137b169bc9ecc7503ae  src/clover_show/clover_show/client.py
+e202ef6030d271e067b296282e18e18b2b76e82ed9948e34a679fc5dba65dc21  src/clover_show/tests/test_telemetry_transport.py
 d0723c8080d3d9cc860e09404255d3d4422820373d4483dada36fd08d200d06d  src/clover_core/src/vpe_publisher_node.cpp
 b1c4045d8fc9901c7d4b29d2f3a1b77c0616bae2d9cb0c1a0124b65d8dfc4930  src/clover_compat/rospy/__init__.py
 fddf26da3617c5a3cf0043e155a2d736738e76c941854fcdc66da720f97148e9  src/clover_compat/clover_compat_runtime/_runtime.py
@@ -111,7 +110,7 @@ c1eecdcaf18a6ef7be270ea83184b1280896ae8475052b6e6185a447457190ad  src/clover_com
 8aefeda56a65a5e38a19572f7029ce97d91f9906dc77379004537f7d86b1f678  src/clover_compat/package.xml
 1680db84930e366ec7a16e9e13aa7b5f343e1160826ac544d785f02ee3f2112d  src/clover_compat/tests/test_legacy_names.py
 HASHES
-    stage "RC2 with diagnostic, rate and Python compatibility updates" colcon build --executor sequential \
+    stage "RC2 with diagnostic, rate, Python and Show updates" colcon build --executor sequential \
         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
     source install/setup.bash
     export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID=81
@@ -135,6 +134,10 @@ for module, relative in [(rospy, "rospy/__init__.py"), (clever.srv, "clever/srv.
     assert path.is_relative_to(Path.cwd() / "install/clover_compat")
     assert path.read_bytes() == (Path("src/clover_compat") / relative).read_bytes()
 assert clever.srv.GetTelemetry is clover.srv.GetTelemetry
+from importlib.util import find_spec
+path = Path(find_spec("clover_show.client").origin).resolve()
+assert path.is_relative_to(Path.cwd() / "install/clover_show")
+assert path.read_bytes() == Path("src/clover_show/clover_show/client.py").read_bytes()
 PY
     stage "Isolated colcon tests" colcon test --executor sequential --return-code-on-test-failure
     stage "Isolated test result" colcon test-result --verbose
@@ -146,7 +149,9 @@ PY
     done
     tests=src/clover_bringup/tests
     ROS_DOMAIN_ID=99 stage "Isolated private names" python3 -B src/clover_compat/tests/check_private_names.py
-    stage "Isolated legacy service contracts" python3 -B /ci/check_legacy_flight.py
+    stage "Isolated legacy service contracts and three public examples" python3 -B /ci/check_legacy_flight.py
+    PYTHONPATH="$PWD/src/clover_show:$PYTHONPATH" stage "Isolated Show transport" \
+        python3 -B -m unittest discover -s src/clover_show/tests -p test_telemetry_transport.py
     # Prove both failures in the original VPE component, without a flight controller.
     original_alignment() {
         local scenario=$1 message=$2
@@ -161,6 +166,10 @@ PY
     ROS_DOMAIN_ID=106 original_alignment step "VPE forwarded inconsistent relative motion"
     ROS_DOMAIN_ID=97 stage "Isolated live detector rates" python3 -B "$tests/check_aruco_fps.py"
     ROS_DOMAIN_ID=102 stage "Transfer detector callback order" python3 -B /ci/check_fps.py --observe-order
+    ROS_DOMAIN_ID=107 stage "Transfer first capture" python3 -B "$tests/check_aruco_start.py"
+    ROS_DOMAIN_ID=108 stage "Transfer pending expiry" python3 -B /ci/check_fps.py --expired
+    ROS_DOMAIN_ID=109 stage "Transfer disable" python3 -B /ci/check_fps.py --disable-pending --late-info
+    ROS_DOMAIN_ID=110 stage "Transfer repeat" python3 -B /ci/check_fps.py --repeat-image --late-info
     ROS_DOMAIN_ID=98 stage "Isolated camera" python3 -B "$tests/check_camera.py"
     ROS_DOMAIN_ID=82 stage "Isolated RC2 graph" python3 -B "$tests/check_graph.py"
     ROS_DOMAIN_ID=83 stage "Isolated RC2 covariance" python3 -B "$tests/check_graph.py" --pose-cov
@@ -219,6 +228,10 @@ PY
         reproduce 'AssertionError: Background telemetry blocked the registration response' \
         python3 -B -m unittest discover -s /src/ws/src/clover_show/tests \
         -p test_telemetry_transport.py -k test_registration_during_background_sample
+    PYTHONPATH="/src/show-before-disconnect:$PYTHONPATH" \
+        reproduce 'AssertionError: Reader dispatched a buffered request after disconnect' \
+        python3 -B -m unittest discover -s /src/ws/src/clover_show/tests \
+        -p test_telemetry_transport.py -k test_disconnect_discards_buffered_request
     ROS_DOMAIN_ID=103 stage "Stock detector callback order" python3 -B /ci/check_fps.py --observe-order
     ROS_DOMAIN_ID=66 reproduce 'Lost first image before matching CameraInfo' python3 -B /ci/check_fps.py
     ROS_DOMAIN_ID=67 reproduce 'cadence mismatch at 30 Hz' python3 -B /src/ws/src/clover_bringup/tests/check_aruco_fps.py
@@ -262,7 +275,7 @@ done
 
 tests=src/clover_bringup/tests
 ROS_DOMAIN_ID=101 stage "Private names with ROS 2 endpoints" python3 -B src/clover_compat/tests/check_private_names.py || failed=1
-stage "Legacy service contracts in memory" python3 -B /ci/check_legacy_flight.py || failed=1
+stage "Legacy service contracts and three public examples in memory" python3 -B /ci/check_legacy_flight.py || failed=1
 domain=50
 for scenario in anchors step origin disabled unpaired; do
     ROS_DOMAIN_ID=$domain stage "VPE alignment $scenario" python3 -B "$tests/check_vpe_alignment.py" "$scenario" || failed=1
@@ -278,6 +291,7 @@ ROS_DOMAIN_ID=62 stage "OFFBOARD and Show" python3 -B "$tests/check_offboard.py"
 ROS_DOMAIN_ID=63 stage "vision clock" python3 -B "$tests/check_vision_clock.py" || failed=1
 ROS_DOMAIN_ID=71 stage "detector cadence and first frame" python3 -B /ci/check_fps.py || failed=1
 ROS_DOMAIN_ID=104 stage "Experimental detector callback order" python3 -B /ci/check_fps.py --observe-order || failed=1
+ROS_DOMAIN_ID=107 stage "Experimental first capture" python3 -B "$tests/check_aruco_start.py" || failed=1
 ROS_DOMAIN_ID=72 stage "map consistency and recovery" python3 -B /ci/check_geometry.py || failed=1
 ROS_DOMAIN_ID=74 stage "corner depth after tilt correction" python3 -B /ci/check_geometry.py --tilt-only || failed=1
 ROS_DOMAIN_ID=75 stage "capture-time IMU and reset" python3 -B /ci/check_geometry.py --imu-only || failed=1
