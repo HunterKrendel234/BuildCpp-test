@@ -20,6 +20,7 @@ rm -- "$archive"
 mkdir "$src/baseline"
 cp -r "$src/ws/src/aruco_pose" "$src/ws/src/clover_peripherals" "$src/baseline/"
 cp -r "$src/ws/src/clover_compat" "$src/ws/src/clover_show" "$src/baseline/"
+cp "$src/ws/src/clover_core/src/vpe_publisher_node.cpp" "$src/baseline/"
 transport="$src/ws/src/clover_show/clover_show/client.py"
 echo "b1c2df3b3812b190eae4eb90e4009a4062e0cbc40d08e8141eac549597033055  $transport" | sha256sum --strict -c -
 patch --batch --forward --fuzz=0 "$transport" < ci/show-transport.patch
@@ -34,6 +35,8 @@ echo "bbb3829a98dd6911948e5cab6f2b881ec1503f3f0e8ef2a8b10523bf2e134910  $old" | 
 install -m 0644 LICENSE "$src/LICENSE"
 for path in ws/src/aruco_pose/src/aruco_components.cpp \
             ws/src/clover_bringup/tests/check_aruco_fps.py \
+            ws/src/clover_bringup/tests/check_vpe_alignment.py \
+            ws/src/clover_core/src/vpe_publisher_node.cpp \
             ws/src/clover_compat/package.xml \
             ws/src/clover_compat/rospy/__init__.py \
             ws/src/clover_compat/clover_compat_runtime/_runtime.py \

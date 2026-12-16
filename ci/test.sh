@@ -90,6 +90,8 @@ cp -R /src/system "$transfer/../system"
     cd "$transfer"
     cp -R /src/ws/src .
     cp /ci/candidate/aruco_components.cpp src/aruco_pose/src/
+    cp /src/baseline/vpe_publisher_node.cpp src/clover_core/src/
+    rm src/clover_bringup/tests/check_vpe_alignment.py
     # Keep the new transport in the experimental suite until reviewed separately.
     cp /src/baseline/clover_show/clover_show/client.py src/clover_show/clover_show/
     rm src/clover_show/tests/test_telemetry_transport.py
@@ -99,6 +101,7 @@ e8db3fc2034863acceff24efe4c3583308e6c62082ce905205c183ba329aac7c  src/clover_bri
 48bf53dbbb07317381637cc5edcab247909141df0657e57725629ea98f4a7760  src/clover_peripherals/clover_peripherals/selfcheck.py
 0962c8cfc7ebde48e54a13447a6d88ef42848351107ae4721e87ae99d75433c8  src/clover_peripherals/tests/test_selfcheck.py
 b1c2df3b3812b190eae4eb90e4009a4062e0cbc40d08e8141eac549597033055  src/clover_show/clover_show/client.py
+d0723c8080d3d9cc860e09404255d3d4422820373d4483dada36fd08d200d06d  src/clover_core/src/vpe_publisher_node.cpp
 b1c4045d8fc9901c7d4b29d2f3a1b77c0616bae2d9cb0c1a0124b65d8dfc4930  src/clover_compat/rospy/__init__.py
 fddf26da3617c5a3cf0043e155a2d736738e76c941854fcdc66da720f97148e9  src/clover_compat/clover_compat_runtime/_runtime.py
 c704d1aadcf035db810b201bfefcff13f07ce36b29f0d858e99569be26f58720  src/clover_compat/tests/test_private_parameters.py
@@ -143,6 +146,19 @@ PY
     done
     tests=src/clover_bringup/tests
     ROS_DOMAIN_ID=99 stage "Isolated private names" python3 -B src/clover_compat/tests/check_private_names.py
+    stage "Isolated legacy service contracts" python3 -B /ci/check_legacy_flight.py
+    # Prove both failures in the original VPE component, without a flight controller.
+    original_alignment() {
+        local scenario=$1 message=$2
+        if stage "Reproduce VPE $scenario" python3 -B \
+            /src/ws/src/clover_bringup/tests/check_vpe_alignment.py "$scenario"; then
+            echo "Original VPE did not exhibit the expected problem"
+            exit 1
+        fi
+        grep -Fq "AssertionError: $message" "$logfile" || exit 1
+    }
+    ROS_DOMAIN_ID=105 original_alignment anchors "VPE confirmed inconsistent local anchors"
+    ROS_DOMAIN_ID=106 original_alignment step "VPE forwarded inconsistent relative motion"
     ROS_DOMAIN_ID=97 stage "Isolated live detector rates" python3 -B "$tests/check_aruco_fps.py"
     ROS_DOMAIN_ID=102 stage "Transfer detector callback order" python3 -B /ci/check_fps.py --observe-order
     ROS_DOMAIN_ID=98 stage "Isolated camera" python3 -B "$tests/check_camera.py"
@@ -246,6 +262,12 @@ done
 
 tests=src/clover_bringup/tests
 ROS_DOMAIN_ID=101 stage "Private names with ROS 2 endpoints" python3 -B src/clover_compat/tests/check_private_names.py || failed=1
+stage "Legacy service contracts in memory" python3 -B /ci/check_legacy_flight.py || failed=1
+domain=50
+for scenario in anchors step origin disabled unpaired; do
+    ROS_DOMAIN_ID=$domain stage "VPE alignment $scenario" python3 -B "$tests/check_vpe_alignment.py" "$scenario" || failed=1
+    domain=$((domain + 1))
+done
 PYTHONPATH="$PWD/src/clover_show:$PYTHONPATH" stage "Background telemetry and registration" \
     python3 -B -m unittest discover -s src/clover_show/tests -p test_telemetry_transport.py || failed=1
 ROS_DOMAIN_ID=58 stage "graph and Flow" python3 -B "$tests/check_graph.py" || failed=1
