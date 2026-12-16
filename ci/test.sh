@@ -263,6 +263,8 @@ PY
         python3 -B /ci/check_geometry.py --tilt-only
     ROS_DOMAIN_ID=70 reproduce 'AssertionError: Delayed markers lost the capture-time IMU on both outputs' \
         python3 -B /ci/check_geometry.py --imu-only
+    ROS_DOMAIN_ID=46 reproduce 'AssertionError: Single-marker map published without a usable vertical' \
+        python3 -B /ci/check_geometry.py --single-only
     cd "$(mktemp -d)"
     stage "Previous detector control" colcon build --base-paths /src/previous/aruco_pose \
         --cmake-args -DCMAKE_BUILD_TYPE=Release
@@ -318,6 +320,7 @@ ROS_DOMAIN_ID=107 stage "Experimental first capture" python3 -B "$tests/check_ar
 ROS_DOMAIN_ID=72 stage "map consistency and recovery" python3 -B /ci/check_geometry.py || failed=1
 ROS_DOMAIN_ID=74 stage "corner depth after tilt correction" python3 -B /ci/check_geometry.py --tilt-only || failed=1
 ROS_DOMAIN_ID=75 stage "capture-time IMU and reset" python3 -B /ci/check_geometry.py --imu-only || failed=1
+ROS_DOMAIN_ID=47 stage "Single known square before and after vertical loss" python3 -B /ci/check_geometry.py --single-only || failed=1
 ROS_DOMAIN_ID=77 stage "earlier calibration before matching stamp" python3 -B /ci/check_fps.py --late-info || failed=1
 ROS_DOMAIN_ID=78 stage "new image replaces pending frame" python3 -B /ci/check_fps.py --superseded || failed=1
 ROS_DOMAIN_ID=79 stage "pending image expiry" python3 -B /ci/check_fps.py --expired || failed=1

@@ -123,7 +123,7 @@ def check_tilt(node, info, send, poses, transforms):
         f"(pose {sorted(rejected.intersection(poses))}, TF {sorted(rejected.intersection(transforms))})")
 
 
-def check_imu(node, send, poses, transforms):
+def check_imu(node, send, poses, transforms, *, single=False):
     # No map TF exists. The only extrinsic is camera_from_body = Rx(pi).
     # With ENU_from_body = Rx(roll), the aligned result is Rx(pi - roll).
     extrinsic = TransformStamped()
@@ -149,6 +149,50 @@ def check_imu(node, send, poses, transforms):
         imu.publish(msg)
         # Allow the depth-one reader to process each IMU before the next arrives.
         spin_for(node, 0.06)
+
+    if single:
+        rejected = set()
+
+        def absent(sec, ids):
+            rejected.add(sec)
+            send(sec, ids)
+            spin_for(node, 0.15)
+            if sec in poses or sec in transforms:
+                raise AssertionError("Single-marker map published without a usable vertical")
+
+        def restored(sec, ids):
+            send(sec, ids)
+            spin_until(node, lambda: sec in poses and sec in transforms, "Map did not recover")
+            for value in (poses[sec].position, transforms[sec].translation):
+                np.testing.assert_allclose([value.x, value.y, value.z], [0., 0., HEIGHT], atol=1e-4)
+
+        # A known square plus an independently tracked object is still a
+        # single map constraint. A second known square is a separate case.
+        restored(20, VISIBLE)
+        absent(21, (141,))
+        absent(22, (141, *EXTERNAL))
+        sample(23, 0, 0)
+        restored(23, (141,))
+        sample(24, -101, 0)
+        absent(24, (141,))
+        sample(25, -100, 0)
+        restored(25, (141, *EXTERNAL))
+        sample(26, -5, 0)
+        sample(26, 0, 0, valid=False)
+        absent(26, (141,))
+        sample(27, 0, 0)
+        restored(27, (141,))
+        # A proper map TF remains sufficient without a matching IMU.
+        direct = TransformStamped()
+        direct.header.frame_id = CAMERA
+        direct.child_frame_id = "map"
+        direct.transform.rotation.x = 1.0
+        direct.transform.rotation.w = 0.0
+        broadcaster.sendTransform(direct)
+        spin_for(node, 0.2)
+        restored(28, (141,))
+        assert rejected.isdisjoint(poses) and rejected.isdisjoint(transforms)
+        return
 
     def frame(sec, roll):
         send(sec, VISIBLE)
@@ -290,7 +334,7 @@ def check_consensus(node, send, valid, verify, poses, transforms):
         sorted(rejected.intersection(transforms)))
 
 
-def check_geometry(node, *, tilt=False, imu=False, consensus=False):
+def check_geometry(node, *, tilt=False, imu=False, consensus=False, single=False):
     qos = qos_profile_sensor_data
     calibration = node.create_publisher(CameraInfo, "/geometry_test/info", qos)
     detections = node.create_publisher(MarkerArray, "/geometry_test/markers", qos)
@@ -332,7 +376,7 @@ def check_geometry(node, *, tilt=False, imu=False, consensus=False):
         check_tilt(node, info, send, poses, transforms)
         return
     if imu:
-        check_imu(node, send, poses, transforms)
+        check_imu(node, send, poses, transforms, single=single)
         return
 
     def verify(seq, count, shift=(0, 0)):
@@ -383,9 +427,10 @@ def check_geometry(node, *, tilt=False, imu=False, consensus=False):
 def main():
     if not __debug__ or {name for _, name in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("Run with assertions enabled in a loopback-only network namespace")
-    if sys.argv[1:] not in ([], ["--tilt-only"], ["--imu-only"], ["--consensus-only"]):
-        raise SystemExit("usage: check_geometry.py [--tilt-only | --imu-only | --consensus-only]")
-    imu = "--imu-only" in sys.argv
+    if sys.argv[1:] not in ([], ["--tilt-only"], ["--imu-only"], ["--consensus-only"], ["--single-only"]):
+        raise SystemExit("usage: check_geometry.py [--tilt-only | --imu-only | --consensus-only | --single-only]")
+    single = "--single-only" in sys.argv
+    imu = "--imu-only" in sys.argv or single
     consensus = "--consensus-only" in sys.argv
     check_fixture()
     rclpy.init(args=[])
@@ -404,7 +449,7 @@ def main():
             "put_markers_count_to_covariance": consensus,
             "camera_info_topic": "/geometry_test/info", "markers_topic": "/geometry_test/markers",
         }, intra_process=True, remaps=remaps)
-        check_geometry(node, tilt="--tilt-only" in sys.argv, imu=imu, consensus=consensus)
+        check_geometry(node, tilt="--tilt-only" in sys.argv, imu=imu, consensus=consensus, single=single)
 
 
 if __name__ == "__main__":

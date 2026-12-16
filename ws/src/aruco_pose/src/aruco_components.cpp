@@ -1144,6 +1144,11 @@ private:
       if (const auto vertical = find_vertical(detected.header.frame_id, markers_stamp)) {
         transform.transform.rotation = align_to_vertical(
           transform.transform.rotation, *vertical, flip_vertical_, auto_flip_);
+      } else if (known_vertical_ == "map" && matched_markers == 1) {
+        // A single planar square can flip between two plausible tilt solutions.
+        // When the map vertical was requested, wait for a usable reference
+        // for this capture. Independent detections remain available.
+        return;
       }
       tf2::Quaternion camera_from_map;
       tf2::fromMsg(transform.transform.rotation, camera_from_map);
