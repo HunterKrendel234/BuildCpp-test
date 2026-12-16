@@ -10,7 +10,7 @@ root="$scratch/overlay"
 mkdir "$root"
 python3 -B /ci/pack.py --verify "$root"
 
-for package in clover_msgs clover_core aruco_pose clover_peripherals; do
+for package in clover_msgs clover_core aruco_pose clover_peripherals clover_compat; do
     COLCON_CURRENT_PREFIX="$root/$package"
     # shellcheck disable=SC1090
     source "$COLCON_CURRENT_PREFIX/share/$package/package.bash"
@@ -45,7 +45,19 @@ from clover_peripherals import selfcheck
 
 
 root = Path(sys.argv[1])
-for package in ("clover_msgs", "clover_core", "aruco_pose", "clover_peripherals"):
+import rospy
+import clever.srv
+import clover.srv
+from cv_bridge import CvBridge
+from image_geometry import PinholeCameraModel
+CvBridge()
+PinholeCameraModel()
+for mod in (rospy, clever.srv, clover.srv):
+    if not Path(mod.__file__).resolve().is_relative_to(root / "clover_compat"):
+        raise RuntimeError("Compatibility module loaded from the wrong prefix")
+if clever.srv.GetTelemetry is not clover.srv.GetTelemetry:
+    raise RuntimeError("The historical module must expose the same generated service types")
+for package in ("clover_msgs", "clover_core", "aruco_pose", "clover_peripherals", "clover_compat"):
     if Path(get_package_prefix(package)).resolve() != root / package:
         raise RuntimeError(f"Incorrect ament prefix for {package}")
 if not Path(selfcheck.__file__).resolve().is_relative_to(root / "clover_peripherals"):

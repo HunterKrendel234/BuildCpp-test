@@ -78,7 +78,7 @@ source /opt/ros/jazzy/setup.bash
 cd ws
 export CFLAGS="-ffile-prefix-map=/src/=./" CXXFLAGS="-ffile-prefix-map=/src/=./"
 export CMAKE_BUILD_PARALLEL_LEVEL=2 MAKEFLAGS=-j2
-# Construct a clean RC2 workspace with only the reviewed diagnostic and rate updates.
+# Construct the reviewed RC2 workspace separately from experimental changes.
 # No experimental prefix has been sourced here. The production overlay is
 # built and tested separately below, including all camera regressions.
 transfer="$(mktemp -d)/ws"
@@ -88,13 +88,23 @@ cp -R /src/system "$transfer/../system"
     cd "$transfer"
     cp -R /src/ws/src .
     cp /ci/candidate/aruco_components.cpp src/aruco_pose/src/
+    # Keep the new transport in the experimental suite until reviewed separately.
+    cp /src/baseline/clover_show/clover_show/client.py src/clover_show/clover_show/
+    rm src/clover_show/tests/test_telemetry_transport.py
     sha256sum --strict -c - <<'HASHES'
 c7060dc1e261666401f51b37d37b53659fbaac5773148c92b2b5bf3011e9ffd2  src/aruco_pose/src/aruco_components.cpp
 e8db3fc2034863acceff24efe4c3583308e6c62082ce905205c183ba329aac7c  src/clover_bringup/tests/check_aruco_fps.py
 48bf53dbbb07317381637cc5edcab247909141df0657e57725629ea98f4a7760  src/clover_peripherals/clover_peripherals/selfcheck.py
 0962c8cfc7ebde48e54a13447a6d88ef42848351107ae4721e87ae99d75433c8  src/clover_peripherals/tests/test_selfcheck.py
+b1c2df3b3812b190eae4eb90e4009a4062e0cbc40d08e8141eac549597033055  src/clover_show/clover_show/client.py
+455a6091b3ee3daacd9cdfe23587a5c0571cff92fb9caeaa318498183d1d7ec7  src/clover_compat/rospy/__init__.py
+4f0d721ce80863260b4a34ff541545b8b7f0399d77fb5287257e9e82b8a132c4  src/clover_compat/clever/__init__.py
+744dd7f153af2a0c3c4d2a4a0cc814f3635ca8463d7fa6d65089aeccbeebfb94  src/clover_compat/clever/srv.py
+6323973f4fe6516bd0002717f683ff944b29b111f86731b0d3e93a300be8b6e4  src/clover_compat/tests/check_private_names.py
+8aefeda56a65a5e38a19572f7029ce97d91f9906dc77379004537f7d86b1f678  src/clover_compat/package.xml
+a8416c9db0d3f55f249e30855bf3b0b915ee5f261528999e20307e8f8568969b  src/clover_compat/tests/test_legacy_names.py
 HASHES
-    stage "RC2 with diagnostic and rate updates" colcon build --executor sequential \
+    stage "RC2 with diagnostic, rate and Python compatibility updates" colcon build --executor sequential \
         --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
     source install/setup.bash
     export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp ROS_DOMAIN_ID=81
@@ -108,6 +118,14 @@ for pkg in ("aruco_pose", "clover_peripherals", "clover_compat", "clover_show", 
 installed = Path(selfcheck.__file__)
 assert installed.resolve().is_relative_to(Path.cwd() / "install/clover_peripherals")
 assert installed.read_bytes() == Path("src/clover_peripherals/clover_peripherals/selfcheck.py").read_bytes()
+import rospy
+import clever.srv
+import clover.srv
+for module, relative in [(rospy, "rospy/__init__.py"), (clever.srv, "clever/srv.py")]:
+    path = Path(module.__file__).resolve()
+    assert path.is_relative_to(Path.cwd() / "install/clover_compat")
+    assert path.read_bytes() == (Path("src/clover_compat") / relative).read_bytes()
+assert clever.srv.GetTelemetry is clover.srv.GetTelemetry
 PY
     stage "Isolated colcon tests" colcon test --executor sequential --return-code-on-test-failure
     stage "Isolated test result" colcon test-result --verbose
@@ -118,6 +136,7 @@ PY
         if grep -q '^OK (skipped=' "$logfile"; then exit 1; fi
     done
     tests=src/clover_bringup/tests
+    ROS_DOMAIN_ID=99 stage "Isolated private names" python3 -B src/clover_compat/tests/check_private_names.py
     ROS_DOMAIN_ID=97 stage "Isolated live detector rates" python3 -B "$tests/check_aruco_fps.py"
     ROS_DOMAIN_ID=98 stage "Isolated camera" python3 -B "$tests/check_camera.py"
     ROS_DOMAIN_ID=82 stage "Isolated RC2 graph" python3 -B "$tests/check_graph.py"
@@ -161,6 +180,14 @@ PY
     }
     reproduce '12.0 is not None' python3 -B -m unittest discover \
         -s /src/ws/src/clover_peripherals/tests -p test_selfcheck.py -k battery
+    PYTHONPATH=/src/baseline/clover_compat reproduce "No module named 'clever'" python3 -B -c 'import clever.srv'
+    PYTHONPATH="/src/baseline/clover_compat:$PYTHONPATH" ROS_DOMAIN_ID=100 \
+        reproduce 'AssertionError: ROS 1 private topic did not resolve under the running node' \
+        python3 -B /src/ws/src/clover_compat/tests/check_private_names.py
+    PYTHONPATH="/src/baseline/clover_show:$PYTHONPATH" \
+        reproduce 'AssertionError: Background telemetry blocked the registration response' \
+        python3 -B -m unittest discover -s /src/ws/src/clover_show/tests \
+        -p test_telemetry_transport.py -k test_registration_during_background_sample
     ROS_DOMAIN_ID=66 reproduce 'Lost first image before matching CameraInfo' python3 -B /ci/check_fps.py
     ROS_DOMAIN_ID=67 reproduce 'cadence mismatch at 30 Hz' python3 -B /src/ws/src/clover_bringup/tests/check_aruco_fps.py
     ROS_DOMAIN_ID=68 reproduce 'Published a contradictory map frame' python3 -B /ci/check_geometry.py
@@ -202,6 +229,9 @@ for package in clover_bringup clover_compat clover_peripherals clover_show clove
 done
 
 tests=src/clover_bringup/tests
+ROS_DOMAIN_ID=101 stage "Private names with ROS 2 endpoints" python3 -B src/clover_compat/tests/check_private_names.py || failed=1
+PYTHONPATH="$PWD/src/clover_show:$PYTHONPATH" stage "Background telemetry and registration" \
+    python3 -B -m unittest discover -s src/clover_show/tests -p test_telemetry_transport.py || failed=1
 ROS_DOMAIN_ID=58 stage "graph and Flow" python3 -B "$tests/check_graph.py" || failed=1
 ROS_DOMAIN_ID=59 stage "graph with covariance" python3 -B "$tests/check_graph.py" --pose-cov || failed=1
 ROS_DOMAIN_ID=60 stage "camera" python3 -B "$tests/check_camera.py" || failed=1
@@ -222,7 +252,7 @@ ROS_DOMAIN_ID=92 stage "duplicate after late calibration" python3 -B /ci/check_f
 ROS_DOMAIN_ID=95 stage "unmapped markers and map replacement" python3 -B /ci/check_mobile.py || failed=1
 ROS_DOMAIN_ID=96 stage "map consensus and ambiguous markers" python3 -B /ci/check_geometry.py --consensus-only || failed=1
 test "$failed" -eq 0
-for package in clover_msgs clover_core aruco_pose clover_peripherals; do
+for package in clover_msgs clover_core aruco_pose clover_peripherals clover_compat; do
     install -m 0644 /src/LICENSE "install/$package/share/$package/LICENSE"
 done
 stage "package RC2 update" python3 -B /ci/pack.py

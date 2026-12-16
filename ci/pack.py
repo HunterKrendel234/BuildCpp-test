@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build or verify the four isolated colcon prefixes of the RC2 bench update."""
+"""Build or verify the isolated colcon prefixes of the RC2 bench update."""
 
 import hashlib
 import io
@@ -18,11 +18,11 @@ import xml.etree.ElementTree as ET
 OUT = Path("/out")
 ARCHIVE = "clover-rc2-arm64.tar.gz"
 ASSETS = (ARCHIVE, "manifest.json", "TESTS.md", "ROLLBACK.md")
-PACKAGES = ("clover_msgs", "clover_core", "aruco_pose", "clover_peripherals")
+PACKAGES = ("clover_msgs", "clover_core", "aruco_pose", "clover_peripherals", "clover_compat")
 DEPS = (
     "libc6", "libstdc++6", "python3", "libopencv-dev", "libgeographiclib-dev",
     "ros-jazzy-rclcpp", "ros-jazzy-rclcpp-components", "ros-jazzy-rclpy",
-    "ros-jazzy-cv-bridge", "ros-jazzy-mavros", "ros-jazzy-mavros-msgs",
+    "ros-jazzy-cv-bridge", "ros-jazzy-image-geometry", "ros-jazzy-mavros", "ros-jazzy-mavros-msgs",
     "ros-jazzy-cyclonedds", "ros-jazzy-rmw-cyclonedds-cpp",
 )
 
@@ -56,7 +56,7 @@ def identity():
         "run_id": int(env["GITHUB_RUN_ID"]), "run_attempt": int(env["GITHUB_RUN_ATTEMPT"]),
         "architecture": "arm64", "os": "Ubuntu 24.04", "ros": "jazzy",
         "build_type": "Release", "dependencies": dependencies,
-        "base": "CloverOS 1.9.1-rc2 with matching ABI and existing hardware drivers",
+        "base": "CloverOS 1.9.1-rc2 with matching ABI and existing drivers. Camera examples also require cv_bridge and image_geometry.",
         "base_sha": "0bea67c2a5d84004eafb64fa09370d3c4a4d082c",
         "simulation_only": True, "archive": ARCHIVE,
     }
@@ -135,7 +135,7 @@ def pack():
         for name in PACKAGES:
             prefix = install / name
             require(prefix.is_dir() and not prefix.is_symlink(), f"Invalid prefix {name}")
-            if name != "clover_peripherals":
+            if name in ("clover_msgs", "clover_core", "aruco_pose"):
                 cache = Path("build", name, "CMakeCache.txt").read_text()
                 require("CMAKE_BUILD_TYPE:STRING=Release" in cache.splitlines(), f"Build type of {name}")
             info = packages[name] = package_info(prefix)
@@ -165,11 +165,14 @@ def pack():
     (OUT / "TESTS.md").write_text(
         "# RC2 ARM64 bench prerelease\n\n"
         "Build gate passed on Ubuntu 24.04 with ROS 2 Jazzy in Release mode. "
-        "The suite covers colcon package tests, Python compatibility, Show, graph and QoS, "
+        "The suite covers colcon package tests, Python private names and historical service imports, "
+        "Show, graph and QoS, "
         "first-frame delivery, detector cadence, inconsistent marker IDs, positive corner "
         "depth after tilt correction, delayed detection with IMU history and reset, "
         "battery freshness, Flow, vision timing and simulated OFFBOARD. "
         "Publication also requires loading the relocated components in a fresh container.\n\n"
+        "The experimental Show transport is tested separately and excluded from this overlay. "
+        "Camera examples need the ROS 2 Jazzy cv_bridge and image_geometry dependencies. "
         "Simulation only. No real sensors, estimator fusion, Show GUI or flight validated. "
         "A rejected command can leave the prior goal active. "
         "A caller timeout cannot recall a request already delivered to the server.\n"

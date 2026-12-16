@@ -19,6 +19,11 @@ tar -xzf "$archive" -C "$src" --strip-components=1 --wildcards "${paths[@]}"
 rm -- "$archive"
 mkdir "$src/baseline"
 cp -r "$src/ws/src/aruco_pose" "$src/ws/src/clover_peripherals" "$src/baseline/"
+cp -r "$src/ws/src/clover_compat" "$src/ws/src/clover_show" "$src/baseline/"
+transport="$src/ws/src/clover_show/clover_show/client.py"
+echo "b1c2df3b3812b190eae4eb90e4009a4062e0cbc40d08e8141eac549597033055  $transport" | sha256sum --strict -c -
+patch --batch --forward --fuzz=0 "$transport" < ci/show-transport.patch
+echo "d35c3542338d247cca471a35e7e9b17fe4859565076ca3c8371cfa46be508078  $transport" | sha256sum --strict -c -
 mkdir "$src/previous"
 cp -r "$src/baseline/aruco_pose" "$src/previous/"
 previous=d187b5bb5e45283cf84266739223369004269137
@@ -29,10 +34,18 @@ echo "bbb3829a98dd6911948e5cab6f2b881ec1503f3f0e8ef2a8b10523bf2e134910  $old" | 
 install -m 0644 LICENSE "$src/LICENSE"
 for path in ws/src/aruco_pose/src/aruco_components.cpp \
             ws/src/clover_bringup/tests/check_aruco_fps.py \
+            ws/src/clover_compat/package.xml \
+            ws/src/clover_compat/rospy/__init__.py \
+            ws/src/clover_compat/clever/__init__.py \
+            ws/src/clover_compat/clever/srv.py \
+            ws/src/clover_compat/tests/check_private_names.py \
+            ws/src/clover_compat/tests/test_legacy_names.py \
+            ws/src/clover_show/tests/test_telemetry_transport.py \
             ws/src/clover_peripherals/clover_peripherals/selfcheck.py \
             ws/src/clover_peripherals/tests/test_selfcheck.py; do
   if [[ -f $path ]]; then
     test ! -L "$path"
+    mkdir -p "$(dirname "$src/$path")"
     install -m 0644 "$path" "$src/$path"
   fi
 done
