@@ -179,7 +179,7 @@ TEST(HeightGuard, AsynchronousFlightStreamsWithIndependentRates)
 // horizontal fix alone must never re-enable a position stream.
 TEST(HeightGuard, CorroborateVisualReacquisitionAcrossBothArrivalOrders)
 {
-  for (int variant = 0; variant < 17; ++variant) {
+  for (int variant = 0; variant < 25; ++variant) {
     SCOPED_TRACE(variant);
     G g;
     auto packet = [](int ms, uint8_t counter) {
@@ -220,19 +220,84 @@ TEST(HeightGuard, CorroborateVisualReacquisitionAcrossBothArrivalOrders)
     if (variant == 7) after.var_x = .008;
     if (variant == 8) after.yaw = .25;
     if (variant == 9) after.x = 2;
+    const auto revision = g.revision();
     g.odometry(t, t.ros, after, variant != 11);
-    if (variant < 2) ASSERT_TRUE(g.verifying());
+    if (variant < 2) {
+      ASSERT_TRUE(g.verifying());
+      EXPECT_NE(g.revision(), revision);
+    }
+    const auto trial_revision = g.revision();
+    const auto conflict = time_at(215);
+    switch (variant) {
+      case 18: g.range(conflict, conflict.ros, 2.4); break;
+      case 19: g.echo(conflict, conflict.ros, {10215, 2.4}); break;
+      case 20: g.local(conflict, conflict.ros, .88); break;
+      case 21: g.vision(conflict, {conflict.ros, 3.0, .5, .8, 0}); break;
+      case 22:
+        g.cancel();
+        g.end();
+        break;
+      default: break;
+    }
+    if (variant >= 18 && variant <= 22) EXPECT_TRUE(g.faulted());
     if (variant != 1 && variant != 13) status(230, variant == 15 ? 0x10 : 0x37f);
     for (int ms = 250; ms <= 600; ms += 50) {
       const auto now = time_at(ms);
       after.time_usec = static_cast<uint64_t>(10000 + ms) * 1000;
       if (variant == 16 && ms == 250) after.z += .06;
-      g.odometry(now, now.ros, after, true);
+      if (variant == 23 && ms <= 300) after.z += .025;
+      if (variant != 17) g.vision(now, {now.ros, .25, .5, .8, 0});
+      g.odometry(now, now.ros, after, variant != 24);
       other(ms);
+      if (variant == 17 && ms == 300) {
+        EXPECT_TRUE(g.verifying());
+        EXPECT_EQ(g.alignments(), 0u);
+      }
     }
     ASSERT_FALSE(g.verifying());
     EXPECT_EQ(g.faulted(), variant >= 2);
     EXPECT_EQ(g.alignments(), variant < 2 ? 1u : 0u);
+    if (variant < 2) EXPECT_NE(g.revision(), trial_revision);
+  }
+}
+
+TEST(HeightGuard, ReacquisitionNeedsAnotherHealthyStatusEdge)
+{
+  for (bool restore : {false, true}) {
+    G g;
+    auto packet = [&g](int ms, uint8_t count, double variance) {
+        const auto t = time_at(ms);
+        g.local(t, t.ros, .8);
+        g.range(t, t.ros, .8);
+        g.echo(t, t.ros, {static_cast<uint32_t>(10000 + ms), .8});
+        g.vision(t, {t.ros, .25, .5, .8, 0});
+        const auto us = static_cast<uint64_t>(10000 + ms) * 1000;
+        g.odometry(t, t.ros, {us, .8, 0, count, .0015, .25, .5, 0, 0, 0, 0, 1,
+          variance, variance}, true);
+      };
+    auto status = [&g](int ms, uint16_t flags) {
+        const auto t = time_at(ms);
+        g.solution(t, t.ros, {static_cast<uint64_t>(10000 + ms) * 1000, flags});
+      };
+    status(100, 0x16f);
+    packet(100, 10, .008);
+    g.begin();
+    g.position_stream(true);
+    packet(150, 12, .005);
+    packet(200, 12, .005);
+    packet(250, 12, .005);
+    ASSERT_TRUE(g.verifying());
+    status(300, 0x37f);
+    ASSERT_EQ(g.alignments(), 1u);
+    status(500, restore ? 0x16f : 0x37f);
+    packet(500, 12, .008);
+    packet(550, 14, .005);
+    packet(600, 14, .005);
+    packet(650, 14, .005);
+    status(700, 0x37f);
+    EXPECT_EQ(g.alignments(), restore ? 2u : 1u);
+    EXPECT_EQ(g.faulted(), !restore);
+    EXPECT_FALSE(g.verifying());
   }
 }
 }  // namespace

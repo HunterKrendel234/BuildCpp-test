@@ -54,6 +54,8 @@ def main():
     tick, last_us, status_us = 0, 0, 0
     camera_tick, reset_tick = None, None
     counter, offset = 0, 0.0
+    increment, reset_z = 2, 0.0
+    vision_ticks = []
 
     def parameters(request, response):
         queried.update(request.names)
@@ -101,6 +103,13 @@ def main():
         t.transform.rotation.w = 1.0
         return t
 
+    def publish_map(stamp, z):
+        markers.sendTransform([
+            transform(stamp, "map", "aruco_map", (0.5, -0.5, z)),
+            transform(stamp, "aruco_map", "aruco_0", (0.0, 0.0, 0.0)),
+            transform(stamp, "aruco_map", "aruco_1", (0.5, 0.25, 0.0)),
+        ])
+
     def wire(stamp, msgid, data):
         msg = Mavlink(magic=253, framing_status=Mavlink.FRAMING_OK, sysid=1, compid=1,
                       msgid=msgid, len=len(data))
@@ -109,7 +118,7 @@ def main():
         height.source.publish(msg)
 
     def update():
-        nonlocal tick, actual, status_us, last_us, counter
+        nonlocal tick, actual, status_us, last_us, counter, offset
         tick += 1
         stamp = node.get_clock().now().to_msg()
         us = time.monotonic_ns() // 1000 - height.boot
@@ -122,6 +131,9 @@ def main():
             actual = tuple(a + (b - a) * fraction for a, b in zip(old, goal))
         east, north, up = actual
         ve, vn, vu = ((a - b) / dt for a, b in zip(actual, old))
+        if tick == reset_tick:
+            counter += increment
+            offset += reset_z
         local = (east, north, up + offset)
         msg = PoseStamped()
         msg.header.frame_id, msg.header.stamp = "map", stamp
@@ -129,16 +141,10 @@ def main():
         msg.pose.orientation.w = 1.0
         visible = camera_tick is not None and tick >= camera_tick
         if visible:
-            vision.publish(msg)
             if tick == camera_tick and counter == 0:
-                # The surveyed map and marker coordinates survive darkness.
-                markers.sendTransform([
-                    transform(stamp, "map", "aruco_map", (0.5, -0.5, 0.0)),
-                    transform(stamp, "aruco_map", "aruco_0", (0.0, 0.0, 0.0)),
-                    transform(stamp, "aruco_map", "aruco_1", (0.5, 0.25, 0.0)),
-                ])
-        if tick == reset_tick:
-            counter += 2
+                publish_map(stamp, 0.0)
+            vision.publish(msg)
+            vision_ticks.append(tick)
         if tick % 4 == 0:
             # ESTIMATOR_STATUS at 5 Hz. Use the same FCU time as ODOMETRY.
             assert not status_us or 0 < us - status_us <= 350_000
@@ -183,20 +189,56 @@ def main():
                                                yaw=math.nan, auto_arm=auto))
 
     def arrived(frame, goal):
-        spin_until(node, lambda: math.dist(actual, goal) < 1e-4, f"Did not reach {frame}")
+        spin_until(node, lambda: (math.dist(actual, goal) < 1e-4 and targets and targets[-1].active
+                                  and targets[-1].frame_id == frame), f"Did not reach {frame}")
         assert targets[-1].active and targets[-1].frame_id == frame, targets[-1]
         assert math.dist(xyz(targets[-1].position_in_map), goal) < 1e-4
         error = call(telemetry, GetTelemetry.Request(frame_id="navigate_target"))
         assert error.connected and math.dist(xyz(error), (0.0, 0.0, 0.0)) < 0.05, error
 
-    def acquire(first=False):
+    def acquire(first=False, poll=False):
         nonlocal camera_tick, reset_tick
         # Align the two counter changes to opposite sides of the 5 Hz status edge.
         spin_until(node, lambda: tick % 4 == 0 and flags[-1] == 0x16F, "No low estimator status")
         camera_tick = tick + (1 if first else 2)
         reset_tick = tick + (2 if first else 5)
+        if poll:
+            spin_until(node, lambda: tick >= reset_tick + 1, "Missing reset")
+            error = call(telemetry, GetTelemetry.Request(frame_id="navigate_target"))
+            assert error.connected and all(math.isfinite(x) for x in xyz(error)), error
+            if first:
+                assert error.z < -0.1, "Premature target arrival while climbing"
         spin_until(node, lambda: tick >= reset_tick + 10, "Vision transition timed out")
+        # A fresh camera observation must follow the changed ODOMETRY.
+        assert reset_tick + 1 in vision_ticks and reset_tick + 2 in vision_ticks
         assert flags[-1] == 0x37F
+
+    def new_flight():
+        nonlocal actual, camera_tick, reset_tick, offset, increment, reset_z
+        # Only the test FCU reports a fresh disarmed heartbeat. Do not clear
+        # the controller or bypass the continuous ground qualification window.
+        state.mode, state.armed, state.system_status = "STABILIZED", False, 3
+        camera_tick = reset_tick = None
+        actual = (0.5, -0.5, 0.1)
+        offset, increment, reset_z = 0.0, 2, 0.0
+        heartbeat()
+        spin_for(node, 2.7)
+        result = call(ready, Trigger.Request())
+        assert result.success, result.message
+        result = command("body", 0.0, 0.0, 0.4, auto=True)
+        assert result.success, result.message
+        arrived("body", (0.5, -0.5, 0.5))
+
+    def stopped(begin, reason):
+        spin_until(node, lambda: None in outputs[begin:] and not targets[-1].active, reason)
+        spin_for(node, 0.45)
+        assert not call(ready, Trigger.Request()).success
+        assert not command("aruco_1", 0.0, 0.0, 0.5).success
+        error = call(telemetry, GetTelemetry.Request(frame_id="navigate_target"))
+        assert error.connected and math.isnan(error.z)
+        assert outputs[begin:].count(None) == 1 and outputs[-1] is None
+        assert all(p is None or math.dist(p, (0.5, -0.5, 0.5)) < 1e-4 for p in outputs[begin:]), reason
+        print("Rejected", reason, flush=True)
 
     exe = Path(get_package_prefix("clover_core")) / "lib/clover_core/simple_offboard"
     server = subprocess.Popen([str(exe), "--ros-args", "-p", "mavros:=example_mock",
@@ -212,7 +254,7 @@ def main():
         spin_until(node, lambda: time.monotonic() - armed_at >= 0.5, "No takeoff")
         assert 0.1 < actual[2] < 0.9 and targets[-1].active
         begin = len(outputs)
-        acquire(first=True)
+        acquire(first=True, poll=True)
         arrived("body", (0.25, -0.25, 0.9))
         assert outputs[begin:].count(None) <= 1
         assert PROFILE.keys() <= queried, queried
@@ -230,7 +272,7 @@ def main():
         assert len(outputs) > begin and all(p and math.dist(p, goal) < 1e-4 for p in outputs[begin:])
         arrived("aruco_map", goal)
         begin = len(outputs)
-        acquire()
+        acquire(poll=True)
         assert outputs[begin:] and outputs[begin:].count(None) <= 1
         assert outputs[-1] and math.dist(outputs[-1], goal) < 1e-4
         arrived("aruco_map", goal)
@@ -256,6 +298,29 @@ def main():
         assert outputs[begin:].count(None) == 1 and outputs[-1] is None
         assert not targets[-1].active and arms == [True] and modes == ["OFFBOARD"]
         print("Vertical reset blocked resumption even after vision recovery", response.message, flush=True)
+
+        # Re-anchoring after darkness can change the static board transform
+        # even with continuous local height and an unchanged reset counter.
+        new_flight()
+        acquire(first=True)
+        response = command("aruco_0", 0.0, 0.0, 0.5)
+        assert response.success, response.message
+        arrived("aruco_0", (0.5, -0.5, 0.5))
+        camera_tick = None
+        spin_for(node, 3.3)
+        assert targets[-1].active and outputs[-1]
+        begin = len(outputs)
+        publish_map(node.get_clock().now().to_msg(), 0.6)
+        stopped(begin, "static map -> aruco_map jump under aruco_0")
+        publish_map(node.get_clock().now().to_msg(), 0.0)
+
+        for delta, jump in ((3, 0.0), (2, -4.582596)):
+            new_flight()
+            begin = len(outputs)
+            increment, reset_z = delta, jump
+            acquire(first=True)
+            stopped(begin, f"vision with reset +{delta}, Z change {jump}")
+        assert arms == [True] * 4 and modes == ["OFFBOARD"] * 4, (arms, modes)
     finally:
         stop_component(server)
         node.destroy_node()

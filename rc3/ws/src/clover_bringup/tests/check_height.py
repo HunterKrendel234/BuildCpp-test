@@ -160,6 +160,11 @@ def exercise(node, stock):
     stopped(brake=False)
     count = len(raw)
     assert not takeoff().success, "Auto-arm reclaimed pilot control"
+    # A horizontal-only reset during manual Position has no OFFBOARD owner.
+    fixture.x = 0.25
+    fixture.counter += 1
+    spin_for(node, 0.4)
+    assert len(raw) == count and modes == ["OFFBOARD"] * 2 and arms == [True] * 2
     fixture.counter += 1
     fixture.z = 3.33
     spin_for(node, 0.4)

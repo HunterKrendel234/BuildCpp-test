@@ -147,6 +147,11 @@ class RuntimeTests(unittest.TestCase):
         packet = create_message(data, "binary", "message", {"action": "filetransfer", "filepath": "animation.csv"})
         self.node.network._process_message(*StreamDecoder().feed(packet)[0])
 
+    def wait_for_queue(self):
+        runner = self.node.runner
+        with runner._condition:
+            self.assertTrue(runner._condition.wait_for(lambda: bool(runner._frames), timeout=1))
+
     def test_registration_ids_and_time_round_trip(self):
         for request_id in ("0042", "id-1", 42):
             with self.subTest(request_id=request_id):
@@ -175,10 +180,13 @@ class RuntimeTests(unittest.TestCase):
             with self.subTest(ground=ground):
                 self.node.config.set("ANIMATION", "ground_level", ground)
                 self.node.network._action("start", {"time": str(time.time())})
-                self.node.runner.start.assert_not_called()
+                with self.assertRaisesRegex(self.client_module.FrameServiceError, "No playable frames"):
+                    self.node.runner.start.call_args.args[0]()
+                self.node.runner.start.reset_mock()
         self.node.config.set("ANIMATION", "ground_level", "current")
         self.node.config.set("FLIGHT", "frame_id", "aruco_map")
         self.node.network._action("start", {"time": "12345.25"})
+        self.assertTrue(self.node.runner.start.call_args.args[0]())
         self.node.control.get_telemetry.assert_called_with("aruco_map")
         self.node.runner.start.assert_called_once()
         self.assertEqual(self.node.runner.start.call_args.args[1], 12345.25)
@@ -353,6 +361,49 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(runner._frames)
         runner._execute.assert_not_called()
         self.node.control.clients["navigate"].call_async.assert_not_called()
+
+    def test_stop_does_not_wait_for_start_telemetry(self):
+        self.connect_fcu()
+        self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        runner._execute = Mock()
+        for action in ("start", "takeoff_z"):
+            entered, release = threading.Event(), threading.Event()
+
+            def wait_for_pose(_frame):
+                entered.set()
+                release.wait(2)
+                return SimpleNamespace(connected=True, x=0, y=0, z=0)
+
+            self.node.control.get_telemetry = Mock(side_effect=wait_for_pose)
+            packet = create_action_message(action, kwargs={"time": time.time(), "z": 1.0})
+            worker = threading.Thread(target=self.node.network._process_message,
+                                      args=StreamDecoder().feed(packet)[0])
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                worker.join(0.5)
+                self.assertFalse(worker.is_alive())
+                self.node.network._process_message(*StreamDecoder().feed(create_action_message("stop"))[0])
+                self.assertTrue(runner.cancelled)
+            finally:
+                release.set()
+                worker.join(2)
+                runner._thread.join(2)
+            runner._execute.assert_not_called()
+
+    def test_delayed_response_aborts_instead_of_bursting_waypoints(self):
+        runner = self.node.runner
+        frames = [Frame(i, i, 0, 1, math.nan, 0, 0, 0, 0.05, "fly") for i in range(6)]
+        with patch.object(time, "time", return_value=100.0) as clock:
+            runner._execute = Mock(side_effect=lambda frame: setattr(clock, "return_value", 100.215))
+            with self.assertLogs("clover_show.client", level="ERROR"):
+                runner.start(frames, 100.0)
+                runner._thread.join(2)
+        runner._execute.assert_called_once_with(frames[0])
+        self.assertTrue(runner.cancelled)
+        self.assertIn("Missed CSV motion deadline", runner.last_task)
 
     def test_scheduled_start_rejects_recovered_height_in_different_session(self):
         self.connect_fcu()
@@ -670,6 +721,7 @@ class RuntimeTests(unittest.TestCase):
             self.connect_fcu(armed=True)
             self.assertEqual(runner.stop_count, 0)
             self.node.network._action("start", start)
+            self.wait_for_queue()
             self.assertTrue(runner._frames)
             token = runner.stop_count
             clock.return_value += self.client_module.FCU_STATE_TIMEOUT
@@ -685,6 +737,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(runner.cancelled)
             self.assertFalse(runner._frames)
             self.node.network._action("start", start)
+            self.wait_for_queue()
             self.assertFalse(runner.cancelled)
             self.assertTrue(runner._frames)
             self.node.control.set_position.assert_not_called()
@@ -828,29 +881,29 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(runner.cancelled)
         self.assertEqual(runner._frames, [newer])
 
-    def test_frame_failure_while_collecting_start_telemetry_invalidates_start(self):
+    def test_frame_failure_before_replacement_telemetry_invalidates_start(self):
         self.connect_fcu(armed=True)
         runner = self.node.runner
         self.addCleanup(runner.stop, wait=True)
         self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
         requested = threading.Event()
+        entered = threading.Event()
         self.addCleanup(requested.set)
 
         def reject(**_kwargs):
+            entered.set()
             requested.wait(2)
             return SimpleNamespace(success=False, message="Busy")
 
-        def telemetry(_frame):
-            requested.set()
-            runner._thread.join(2)
-            return SimpleNamespace(connected=True, x=0, y=0, z=0)
-
         self.node.control.set_position = Mock(side_effect=reject)
-        self.node.control.get_telemetry = Mock(side_effect=telemetry)
+        self.node.control.get_telemetry = Mock()
         with self.assertLogs("clover_show.client", level="ERROR"):
             runner.start([Frame(17, 1, 2, 3, math.nan, 0, 0, 0, 0.0)], time.time())
+            self.assertTrue(entered.wait(1))
             self.node.network._action("start", {"time": str(time.time() + 60)})
-        self.assertTrue(requested.is_set())
+            requested.set()
+            runner._thread.join(2)
+        self.node.control.get_telemetry.assert_not_called()
         self.assertTrue(runner.cancelled)
         self.assertFalse(runner._frames)
         self.assertIn("Busy", runner.last_task)
@@ -924,12 +977,14 @@ class RuntimeTests(unittest.TestCase):
 
         self.node.control.get_telemetry.side_effect = interrupted
         self.node.network._action("start", start)
+        runner._thread.join(2)
         self.node.network._action("resume", start)
         self.assertTrue(runner.cancelled)
         self.assertFalse(runner._frames)
         self.node.control.get_telemetry.side_effect = None
         self.node.control.get_telemetry.return_value = pose
         self.node.network._action("start", start)
+        self.wait_for_queue()
         self.assertFalse(runner.cancelled)
         self.assertTrue(runner._frames)
         self.node.network._action("stop", {})
@@ -1078,7 +1133,8 @@ class RuntimeTests(unittest.TestCase):
         self.node.reload_animation()
         start = time.time() + 5.0
         self.node.network._start_animation(start)
-        frames, scheduled = self.node.runner.start.call_args.args
+        prepare, scheduled = self.node.runner.start.call_args.args
+        frames = prepare()
         self.assertEqual(scheduled, start)
         self.assertEqual(frames[-1].action, "led_off")
         self.assertEqual(frames[-1].get_color(), (0, 0, 0))

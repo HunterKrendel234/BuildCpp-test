@@ -102,10 +102,13 @@ public:
         invalidate("PX4 odometry clock discontinuity");
       } else if (sample.reset_counter != last_.reset_counter) {
         if (!confirmed || !active_ || !position_stream_ || problem(now, false) ||
-          !transition_.start(now.tick, now.ros, stamp, last_, sample, observation()))
+          !transition_.start(now.tick, now.ros, odom_.stamp, stamp, last_, sample, observation()))
         {
           invalidate("PX4 odometry reset counter changed");
         } else {
+          // Invalidate commands that resolved TF before this discontinuity,
+          // even if the trial completes before the command commits.
+          ++revision_;
           ++start_revision_;
           since_.reset();
         }
@@ -186,7 +189,11 @@ public:
   // An unstable ground window cancels scheduled starts. During flight it
   // must not cancel an in-progress service waiting for an ordinary TF.
   uint64_t start_revision() const { return start_revision_; }
-  void cancel() { clear(); }
+  void cancel()
+  {
+    if (verifying()) invalidate("cancelled during visual alignment");
+    else clear();
+  }
   bool active() const { return active_; }
   bool faulted() const { return fault_ != nullptr; }
   bool verifying() const { return transition_.pending(); }
@@ -257,6 +264,8 @@ private:
       if (reason || !transition_.check(now.tick, now.ros, odom_.stamp, last_, observation())) {
         invalidate(reason ? reason : "uncertain visual alignment");
       } else if (!verifying()) {
+        // A service could have started while confirmation was pending.
+        ++revision_;
         ++alignments_;
       }
       return;

@@ -89,6 +89,7 @@ class HeightFixture:
         isolated()
         self.node = node
         self.z = z
+        self.x = 0.0
         self.vz = 0.0
         self.counter = 0
         self.range = z
@@ -118,6 +119,7 @@ class HeightFixture:
         if self.odom:
             data = bytearray(232)
             struct.pack_into("<Q", data, 0, us)
+            struct.pack_into("<f", data, 12, self.x)
             struct.pack_into("<ff", data, 16, -self.z, 1.0)
             struct.pack_into("<f", data, 44, -self.vz)
             struct.pack_into("<f", data, 104, 0.0025)
@@ -127,6 +129,7 @@ class HeightFixture:
             msg = PoseStamped()
             msg.header.frame_id = "map"
             msg.header.stamp = stamp
+            msg.pose.position.x = self.x
             msg.pose.position.z = self.z
             msg.pose.orientation.w = 1.0
             self.pose.publish(msg)

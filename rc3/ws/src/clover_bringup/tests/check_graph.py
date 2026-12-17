@@ -267,9 +267,14 @@ def check_force_init_stops(node, state_pub, reliable):
             cleanup.callback(node.destroy_subscription, sub)
             load = component_container(node, cleanup, "bootstrap_test")
             load("clover_core", "VpePublisherNode",
-                 {"force_init": True, "force_init_timeout": 0.5, "output_topic": topic})
+                 {"force_init": True, "force_init_timeout": 0.5, "output_topic": topic,
+                  "frame_id": "aruco_map_detected", "offset_frame_id": "aruco_map"})
+            aligned = []
+            real = node.create_subscription(PoseStamped, "/vpe_publisher/aligned_vision", aligned.append, reliable)
+            cleanup.callback(node.destroy_subscription, real)
             spin_until(node, lambda: state_pub.get_subscription_count() > state_subscribers
-                       and sub.get_publisher_count(), "Bootstrap test endpoints did not match")
+                       and sub.get_publisher_count() and real.get_publisher_count(),
+                       "Bootstrap test endpoints did not match")
 
             def heartbeat(is_armed):
                 state = State(connected=True, armed=is_armed)
@@ -285,6 +290,7 @@ def check_force_init_stops(node, state_pub, reliable):
             heartbeat(False)
             spin_for(node, 0.25)
             assert len(seen) == count, "Bootstrap restarted after arming or its deadline"
+            assert not aligned, "Bootstrap was incorrectly counted as an ArUco observation"
         spin_until(node, lambda: state_pub.get_subscription_count() == state_subscribers,
                    "Bootstrap test node did not leave the graph")
 
@@ -296,7 +302,11 @@ def check_vpe_anchor(node, state_pub, reliable):
     with ExitStack() as cleanup:
         load = component_container(node, cleanup, "anchor_test")
         load("clover_core", "VpePublisherNode", {
-            "offset_frame_id": "flight_test_aruco_map", "offset_timeout": 0.45, "output_topic": topic})
+            "frame_id": "aruco_map_detected", "offset_frame_id": "aruco_map",
+            "offset_timeout": 0.45, "output_topic": topic})
+        aligned = []
+        real = node.create_subscription(PoseStamped, "/vpe_publisher/aligned_vision", aligned.append, reliable)
+        cleanup.callback(node.destroy_subscription, real)
         sub = node.create_subscription(PoseStamped, topic, estimates.append, reliable)
         cleanup.callback(node.destroy_subscription, sub)
         vision = node.create_publisher(PoseStamped, "/vpe_publisher/pose", reliable)
@@ -329,6 +339,7 @@ def check_vpe_anchor(node, state_pub, reliable):
                     local.publish(anchor)
                     spin_for(node, 0.02)
             board = PoseStamped()
+            board.header.frame_id = "base_link"
             board.header.stamp = stamp.to_msg()
             board.pose.position.x = 0.5
             board.pose.orientation.w = 1.0
@@ -341,6 +352,8 @@ def check_vpe_anchor(node, state_pub, reliable):
                 observe(anchor_x)
             spin_until(node, lambda: len(estimates) > count, "VPE did not align to a fresh anchor")
             assert len(estimates) == count + 1
+            spin_until(node, lambda: len(aligned) > count, "VPE omitted measured alignment")
+            assert aligned == estimates, "Unconfirmed pose entered the aligned vision channel"
             pose = estimates[-1].pose
             np.testing.assert_allclose(
                 (pose.position.x, pose.position.y, pose.position.z, pose.orientation.z, pose.orientation.w),
