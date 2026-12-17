@@ -1300,7 +1300,9 @@ private:
     if (setpoint_type_ == VELOCITY) {
       try {
         setpoint_velocity_local_ = resolve_velocity(setpoint_velocity_);
-      } catch (const tf2::TransformException & error) {
+        check_map_locked(marker_frame(setpoint_velocity_.header.frame_id) ||
+          marker_frame(yaw_frame_id_));
+      } catch (const std::runtime_error & error) {
         height_.invalidate("velocity transform lost");
         throw OffboardError("velocity_transform_lost", error.what());
       }
@@ -1825,7 +1827,9 @@ private:
       if (auto_arm) {
         check_manual_control_locked();
       }
-      const bool guarded = position_control || auto_arm || height_.active();
+      const bool map_velocity = next_type == VELOCITY &&
+        (marker_frame(next_velocity.header.frame_id) || marker_frame(next_yaw_frame));
+      const bool guarded = position_control || map_velocity || auto_arm || height_.active();
       if (direct_attitude) {
         height_.end();  // Keep the navigation fault latched.
       } else if (guarded || height_.faulted()) {
@@ -1835,8 +1839,9 @@ private:
           throw std::runtime_error("Height changed while preparing the setpoint");
         }
         try {
-          check_map_locked(position_control && (marker_frame(next_position.header.frame_id) ||
-            marker_frame(next_altitude.header.frame_id) || marker_frame(next_yaw_frame)));
+          check_map_locked(map_velocity || (position_control &&
+            (marker_frame(next_position.header.frame_id) || marker_frame(next_altitude.header.frame_id) ||
+            marker_frame(next_yaw_frame))));
         } catch (const tf2::TransformException &) {
           height_.invalidate("unverified ArUco map");
           throw;

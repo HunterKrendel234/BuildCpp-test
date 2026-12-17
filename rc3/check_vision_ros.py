@@ -26,7 +26,7 @@ def main():
     import rclpy
     from ament_index_python.packages import get_package_prefix
     from clover_msgs.msg import NavTarget
-    from clover_msgs.srv import GetTelemetry, Navigate
+    from clover_msgs.srv import GetTelemetry, Navigate, SetVelocity
     from geometry_msgs.msg import PoseStamped, TransformStamped
     from mavros_msgs.msg import Mavlink, ParamEvent, PositionTarget, State
     from mavros_msgs.srv import CommandBool, SetMode
@@ -182,6 +182,7 @@ def main():
     node.create_timer(0.05, update)
     ready = node.create_client(Trigger, "/simple_offboard/height_ready")
     navigate = node.create_client(Navigate, "/navigate")
+    velocity = node.create_client(SetVelocity, "/set_velocity")
     telemetry = node.create_client(GetTelemetry, "/get_telemetry")
 
     def call(client, request):
@@ -309,6 +310,8 @@ def main():
         new_flight()
         begin, previous = len(outputs), len(targets)
         response = command("aruco_0", 0.0, 0.0, 0.5)
+        assert not response.success and "No current ArUco registration" in response.message, response
+        response = call(velocity, SetVelocity.Request(frame_id="aruco_map", vx=1.0, yaw=math.nan))
         assert not response.success and "No current ArUco registration" in response.message, response
         spin_until(node, lambda: len(targets) > previous and len(outputs) > begin,
                    "Rejected marker command interrupted body stream")

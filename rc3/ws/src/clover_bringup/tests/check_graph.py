@@ -327,13 +327,13 @@ def check_vpe_anchor(node, state_pub, reliable):
                    and clock.get_subscription_count() and state_pub.get_subscription_count() > state_subscribers,
                    "VPE anchor test endpoints did not match")
 
-        def heartbeat(connected):
-            state = State(connected=connected, armed=True)
+        def heartbeat(connected, armed=True):
+            state = State(connected=connected, armed=armed)
             state.header.stamp = node.get_clock().now().to_msg()
             state_pub.publish(state)
             spin_for(node, 0.06)
 
-        def observe(anchor_x=None, stale=False):
+        def observe(anchor_x=None, stale=False, z=1.0):
             stamp = node.get_clock().now() - Duration(seconds=0.04)
             if anchor_x is not None:
                 for delta in ((-0.08,) if stale else (-0.015, 0.015)):
@@ -342,7 +342,7 @@ def check_vpe_anchor(node, state_pub, reliable):
                     anchor.header.stamp = (stamp + Duration(seconds=delta)).to_msg()
                     anchor.pose.position.x = anchor_x + delta
                     anchor.pose.position.y = 2.0
-                    anchor.pose.position.z = 1.0
+                    anchor.pose.position.z = z
                     anchor.pose.orientation.z = np.sin((0.4 + delta) / 2)
                     anchor.pose.orientation.w = np.cos((0.4 + delta) / 2)
                     local.publish(anchor)
@@ -406,6 +406,23 @@ def check_vpe_anchor(node, state_pub, reliable):
             observe()
         assert len(estimates) == 3, "VPE reused a pre-disconnect offset"
         reacquire(9.0)
+        # A disarmed height jump with uninterrupted vision must reacquire
+        # from measured poses even though the static map has not expired.
+        heartbeat(True, armed=False)
+        for z in (4.682596, 0.1):
+            count = len(registrations)
+            observe(9.0, z=z)
+            assert len(registrations) == count, "Accepted the old Z registration"
+            observe(9.0, z=z)
+            spin_until(node, lambda: len(registrations) > count, "No ground re-alignment")
+            assert abs(registrations[-1].transform.translation.z - z) < 1e-6
+            assert abs(estimates[-1].pose.position.z - z) < 1e-6
+        # A similar jump while armed cannot silently move the registration.
+        heartbeat(True)
+        count = len(registrations)
+        for _ in range(2):
+            observe(9.0, z=4.682596)
+        assert len(registrations) == count, "Re-registered through an in-flight Z reset"
 
 
 def check_retained_states(node, latched):
