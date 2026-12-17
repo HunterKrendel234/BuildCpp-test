@@ -23,7 +23,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
 from check_graph import is_position_yaw, spin_for, spin_until, stop_component
-from height_fixture import HeightFixture, isolated
+from height_fixture import HeightFixture, isolated_graph
 
 
 def check_show_rejection(node, heartbeat, targets, setpoints, set_position):
@@ -449,7 +449,7 @@ def check_land_waits(node):
 
 
 def main():
-    isolated()
+    isolated_graph()
     executable = Path(get_package_prefix("clover_core")) / "lib/clover_core/simple_offboard"
     rclpy.init()
     try:

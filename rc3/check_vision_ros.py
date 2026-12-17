@@ -44,6 +44,7 @@ def main():
     heart = node.create_publisher(State, fc + "state", 10)
     pose = node.create_publisher(PoseStamped, fc + "local_position/pose", 10)
     vision = node.create_publisher(PoseStamped, "/vpe_publisher/aligned_vision", 10)
+    registration = node.create_publisher(TransformStamped, "/vpe_publisher/registration", 10)
     tf, markers = TransformBroadcaster(node), StaticTransformBroadcaster(node)
     height = HeightFixture(node, "example_mock", 0.1, publish_pose=False, manual=True)
     height.odom = False  # Publish the full PX4 pose and covariance below.
@@ -56,6 +57,7 @@ def main():
     counter, offset = 0, 0.0
     increment, reset_z = 2, 0.0
     vision_ticks = []
+    map_position = (0.5, -0.5, 0.0)
 
     def parameters(request, response):
         queried.update(request.names)
@@ -104,8 +106,10 @@ def main():
         return t
 
     def publish_map(stamp, z):
+        nonlocal map_position
+        map_position = (0.5, -0.5, z)
         markers.sendTransform([
-            transform(stamp, "map", "aruco_map", (0.5, -0.5, z)),
+            transform(stamp, "map", "aruco_map", map_position),
             transform(stamp, "aruco_map", "aruco_0", (0.0, 0.0, 0.0)),
             transform(stamp, "aruco_map", "aruco_1", (0.5, 0.25, 0.0)),
         ])
@@ -143,6 +147,7 @@ def main():
         if visible:
             if tick == camera_tick and counter == 0:
                 publish_map(stamp, 0.0)
+            registration.publish(transform(stamp, "map", "aruco_map", map_position))
             vision.publish(msg)
             vision_ticks.append(tick)
         if tick % 4 == 0:
@@ -299,13 +304,25 @@ def main():
         assert not targets[-1].active and arms == [True] and modes == ["OFFBOARD"]
         print("Vertical reset blocked resumption even after vision recovery", response.message, flush=True)
 
-        # Re-anchoring after darkness can change the static board transform
-        # even with continuous local height and an unchanged reset counter.
+        # A cached static TF from the previous flight must not be sufficient
+        # to start a new marker goal, or invalidate the independent body goal.
         new_flight()
+        begin, previous = len(outputs), len(targets)
+        response = command("aruco_0", 0.0, 0.0, 0.5)
+        assert not response.success and "No current ArUco registration" in response.message, response
+        spin_until(node, lambda: len(targets) > previous and len(outputs) > begin,
+                   "Rejected marker command interrupted body stream")
+        arrived("body", (0.5, -0.5, 0.5))
+        assert all(t.active and t.frame_id == "body" for t in targets[previous:])
+        assert all(p and math.dist(p, (0.5, -0.5, 0.5)) < 1e-4 for p in outputs[begin:])
         acquire(first=True)
         response = command("aruco_0", 0.0, 0.0, 0.5)
         assert response.success, response.message
         arrived("aruco_0", (0.5, -0.5, 0.5))
+        print("Marker goal required fresh registration after disarm; body goal preserved", flush=True)
+
+        # Re-anchoring after darkness can change the static board transform
+        # even with continuous local height and an unchanged reset counter.
         camera_tick = None
         spin_for(node, 3.3)
         assert targets[-1].active and outputs[-1]

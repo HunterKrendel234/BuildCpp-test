@@ -1,4 +1,7 @@
 """Synthetic inputs for an isolated graph with no FCU, devices or external peers."""
+import hashlib
+import os
+from pathlib import Path
 import socket
 import struct
 import time
@@ -12,6 +15,23 @@ from sensor_msgs.msg import Range
 def isolated():
     if not __debug__ or {n for _, n in socket.if_nameindex()} != {"lo"}:
         raise RuntimeError("Height tests require assertions and a loopback-only network namespace")
+
+
+def isolated_graph():
+    # The existing ROS workspace job runs in a GitHub-hosted Docker container
+    # with a build network. Only its mock ROS graph can use the pinned, lo-only
+    # Cyclone DDS profile. Packet and FCU replay tests still require --network none.
+    uri = os.environ.get("CYCLONEDDS_URI", "")
+    if (__debug__ and os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("GITHUB_WORKFLOW") == "ROS 2 Jazzy workspace"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and Path("/.dockerenv").is_file()
+            and os.environ.get("RMW_IMPLEMENTATION") == "rmw_cyclonedds_cpp"
+            and uri.startswith("file:///") and uri.endswith("/clover_bringup/config/cyclonedds.xml")
+            and hashlib.sha256(Path(uri[7:]).read_bytes()).hexdigest() ==
+            "4f1d02871c2136ae6e9614ab9ca5e0adcdf638f2e4e2959accf96d9490efc9d6"):
+        return
+    isolated()
 
 
 def echo_cm(r):
@@ -86,7 +106,7 @@ def verify_router(node, peer):
 
 class HeightFixture:
     def __init__(self, node, mavros="mavros", z=1.0, publish_pose=True, manual=False):
-        isolated()
+        isolated_graph()
         self.node = node
         self.z = z
         self.x = 0.0

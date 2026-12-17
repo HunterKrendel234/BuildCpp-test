@@ -36,6 +36,7 @@ def main(name):
     state = State(connected=True, armed=False, mode="STABILIZED")
     heart = node.create_publisher(State, fc + "state", 10)
     pose = node.create_publisher(PoseStamped, fc + "local_position/pose", 10)
+    registration = node.create_publisher(TransformStamped, "/vpe_publisher/registration", 10)
     tf = TransformBroadcaster(node)
     fixture = HeightFixture(node, "example_mock", 0.1, publish_pose=False, manual=True)
     origin = (-0.5, 0.25, 0.1)
@@ -101,6 +102,8 @@ def main(name):
             t.transform.translation.x, t.transform.translation.y, t.transform.translation.z = offset
             t.transform.rotation.w = 1.0
             frames.append(t)
+            if child == "aruco_map":
+                registration.publish(t)
         tf.sendTransform(frames)
 
     node.create_service(SetMode, fc + "set_mode", mode)

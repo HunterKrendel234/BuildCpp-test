@@ -19,7 +19,7 @@ import cv2
 from clover_msgs.msg import LedState, NavTarget
 from clover_msgs.srv import SetPosition, SetVelocity
 from composition_interfaces.srv import LoadNode
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, TransformStamped
 from mavros_msgs.msg import OpticalFlowRad, PositionTarget, State, TimesyncStatus
 import numpy as np
 import rclpy
@@ -35,7 +35,7 @@ from sensor_msgs.msg import Image, Range
 from tf2_msgs.msg import TFMessage
 
 from check_flow import check_flow_frames
-from height_fixture import HeightFixture, isolated, verify_router
+from height_fixture import HeightFixture, isolated, isolated_graph, verify_router
 
 
 IGNORE_ACCEL = PositionTarget.IGNORE_AFX | PositionTarget.IGNORE_AFY | PositionTarget.IGNORE_AFZ
@@ -270,6 +270,10 @@ def check_force_init_stops(node, state_pub, reliable):
                  {"force_init": True, "force_init_timeout": 0.5, "output_topic": topic,
                   "frame_id": "aruco_map_detected", "offset_frame_id": "aruco_map"})
             aligned = []
+            registrations = []
+            link = node.create_subscription(TransformStamped, "/vpe_publisher/registration",
+                                            registrations.append, reliable)
+            cleanup.callback(node.destroy_subscription, link)
             real = node.create_subscription(PoseStamped, "/vpe_publisher/aligned_vision", aligned.append, reliable)
             cleanup.callback(node.destroy_subscription, real)
             spin_until(node, lambda: state_pub.get_subscription_count() > state_subscribers
@@ -291,6 +295,7 @@ def check_force_init_stops(node, state_pub, reliable):
             spin_for(node, 0.25)
             assert len(seen) == count, "Bootstrap restarted after arming or its deadline"
             assert not aligned, "Bootstrap was incorrectly counted as an ArUco observation"
+            assert not registrations, "Bootstrap registered a map without vision"
         spin_until(node, lambda: state_pub.get_subscription_count() == state_subscribers,
                    "Bootstrap test node did not leave the graph")
 
@@ -305,6 +310,10 @@ def check_vpe_anchor(node, state_pub, reliable):
             "frame_id": "aruco_map_detected", "offset_frame_id": "aruco_map",
             "offset_timeout": 0.45, "output_topic": topic})
         aligned = []
+        registrations = []
+        link = node.create_subscription(TransformStamped, "/vpe_publisher/registration",
+                                        registrations.append, reliable)
+        cleanup.callback(node.destroy_subscription, link)
         real = node.create_subscription(PoseStamped, "/vpe_publisher/aligned_vision", aligned.append, reliable)
         cleanup.callback(node.destroy_subscription, real)
         sub = node.create_subscription(PoseStamped, topic, estimates.append, reliable)
@@ -354,6 +363,13 @@ def check_vpe_anchor(node, state_pub, reliable):
             assert len(estimates) == count + 1
             spin_until(node, lambda: len(aligned) > count, "VPE omitted measured alignment")
             assert aligned == estimates, "Unconfirmed pose entered the aligned vision channel"
+            spin_until(node, lambda: len(registrations) > count, "VPE omitted registration")
+            assert len(registrations) == count + 1
+            registration = registrations[-1]
+            assert registration.header == estimates[-1].header and registration.child_frame_id == "aruco_map"
+            offset = registration.transform.translation
+            np.testing.assert_allclose((offset.x, offset.y, offset.z),
+                                       (anchor_x + .5 * np.cos(.4), 2 + .5 * np.sin(.4), 1), atol=1e-6)
             pose = estimates[-1].pose
             np.testing.assert_allclose(
                 (pose.position.x, pose.position.y, pose.position.z, pose.orientation.z, pose.orientation.w),
@@ -531,11 +547,13 @@ def check_offboard_stop(node, state_pub, reliable):
 
 
 def main():
-    isolated()
+    isolated_graph()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mavros", action="store_true", help="Check MAVROS with the image's GeographicLib datasets")
     parser.add_argument("--pose-cov", action="store_true", help="Exercise optional covariance output")
     args = parser.parse_args()
+    if args.mavros:
+        isolated()
     share = Path(get_package_share_directory("clover_bringup"))
     map_path = share / "maps/map.txt"
     rclpy.init(args=["--ros-args", "-p", "led_node:hardware_enabled:=false",

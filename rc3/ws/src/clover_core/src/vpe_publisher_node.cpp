@@ -89,6 +89,8 @@ public:
     if (frame_id_ == "aruco_map_detected" && offset_frame_id_ == "aruco_map") {
       aligned_publisher_ = create_publisher<geometry_msgs::msg::PoseStamped>(
         "/vpe_publisher/aligned_vision", output_qos);
+      registration_publisher_ = create_publisher<geometry_msgs::msg::TransformStamped>(
+        "/vpe_publisher/registration", output_qos);
     }
     if (declare_parameter<bool>("publish_pose_cov", false)) {
       covariance_publisher_ = create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>(
@@ -488,7 +490,16 @@ private:
       publish_estimate(output);
       // Only a real, accepted ArUco observation with a measured map offset.
       // Never publish the force-init pose as evidence of vision acquisition.
-      if (aligned_publisher_ && offset_initialized_) aligned_publisher_->publish(output);
+      if (aligned_publisher_ && offset_initialized_) {
+        // Unlike /tf_static, this evidence is volatile and timestamped with
+        // the accepted observation. TF caches outlive an FCU reconnect.
+        geometry_msgs::msg::TransformStamped registration;
+        registration.header = output.header;
+        registration.child_frame_id = offset_frame_id_;
+        registration.transform = tf2::toMsg(offset_);
+        registration_publisher_->publish(registration);
+        aligned_publisher_->publish(output);
+      }
       last_raw_position_ = raw_position;
       last_raw_rotation_ = raw_rotation;
       last_vpe_stamp_ = stamp;
@@ -549,6 +560,7 @@ private:
   std::shared_ptr<tf2_ros::StaticTransformBroadcaster> static_transform_broadcaster_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr publisher_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr aligned_publisher_;
+  rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr registration_publisher_;
   rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr covariance_publisher_;
   rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr pose_sub_, local_position_sub_;
   rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr pose_cov_sub_;

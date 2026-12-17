@@ -251,6 +251,21 @@ public:
       }, subscription_options);
     ev_profile_ = std::make_unique<EvProfile>(
       *this, topic("param/get_parameters"), topic("param/event"));
+    registration_sub_ = create_subscription<TransformStamped>(
+      "/vpe_publisher/registration", rclcpp::SensorDataQoS().keep_last(1),
+      [this](TransformStamped::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        const auto stamp = stamp_ns(msg->header);
+        if (msg->header.frame_id == local_frame_ && msg->child_frame_id == "aruco_map" &&
+          state_.connected && current_heartbeat(state_) && stamp > registration_epoch_ &&
+          HeightGuard::fresh(stamp, now().nanoseconds()))
+        {
+          registration_ = *msg;
+          registration_revision_ = height_.revision();
+        } else {
+          registration_.reset();
+        }
+      }, subscription_options);
     aligned_sub_ = create_subscription<PoseStamped>(
       "/vpe_publisher/aligned_vision", rclcpp::SensorDataQoS(),
       [this](PoseStamped::ConstSharedPtr msg) {
@@ -532,6 +547,12 @@ private:
         !state_.connected || receipt_age(state_received_) > state_timeout_.seconds());
       height_.state(!state.connected || !current_heartbeat(state), !state.armed, state.mode == "OFFBOARD",
         !state_.connected || receipt_age(state_received_) > state_timeout_.seconds());
+      if (!state.connected || !state_.connected || !current_heartbeat(state) ||
+        (state_.armed && !state.armed) || receipt_age(state_received_) > state_timeout_.seconds())
+      {
+        registration_.reset();
+        registration_epoch_ = now().nanoseconds();
+      }
       if (state_.armed && !state.armed) height_.invalidate("FCU disarmed");
       previous = state_;
       state_ = state;
@@ -763,6 +784,15 @@ private:
         response.cell_voltage = battery.cell_voltage[0];
       }
     }
+    if (marker_frame(frame_id)) {
+      std::lock_guard<std::recursive_mutex> lock(control_mutex_);
+      std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
+      try {
+        check_map_locked(true, false);
+      } catch (const std::runtime_error &) {
+        return;
+      }
+    }
     if (relative_to_target) {
       tf2::Transform local_from_target;
       for (;;) {
@@ -776,6 +806,12 @@ private:
           return;
         }
         if (height_.verifying()) continue;
+        try {
+          check_map_locked(marker_frame(setpoint_position_.header.frame_id) ||
+            marker_frame(setpoint_altitude_.header.frame_id) || marker_frame(yaw_frame_id_), false);
+        } catch (const std::runtime_error &) {
+          return;
+        }
         if (!HeightGuard::fresh(stamp_ns(target_tf_.header), now().nanoseconds()) ||
           (alignment_seen_ != height_.alignments() && !ev_profile_->confirmed())) return;
         // Use the very same local sample that passed the height guard. A
@@ -1117,7 +1153,7 @@ private:
   // The surveyed map is static in TF, but VPE can replace its registration
   // after a blackout. Compare to the original registration across commands,
   // including Show frames and partial altitude/yaw updates.
-  void check_map_locked(bool using_map)
+  void check_map_locked(bool using_map, bool commit = true)
   {
     if (!using_map) return;
     const rclcpp::Time latest(0, 0, get_clock()->get_clock_type());
@@ -1128,14 +1164,33 @@ private:
     check_transform_stamp(tf.header);
     tf2::Transform current;
     tf2::fromMsg(tf.transform, current);
-    if (!map_anchor_) map_anchor_ = current;
-    const auto delta = current.getOrigin() - map_anchor_->getOrigin();
+    tf2::Transform anchor;
+    if (map_anchor_) {
+      anchor = *map_anchor_;
+    } else {
+      // Start a route only with a measured registration from this session.
+      // A stale transient-local TF must never authorize the first map goal.
+      if (!registration_ || registration_revision_ != height_.revision() ||
+        !HeightGuard::fresh(stamp_ns(registration_->header), now().nanoseconds()))
+      {
+        throw std::runtime_error("No current ArUco registration");
+      }
+      tf2::fromMsg(registration_->transform, anchor);
+      constexpr double precision = std::numeric_limits<float>::epsilon();
+      if (!((current.getOrigin() - anchor.getOrigin()).length() <= precision &&
+        current.getRotation().angleShortestPath(anchor.getRotation()) <= precision))
+      {
+        throw std::runtime_error("ArUco registration and TF disagree");
+      }
+    }
+    const auto delta = current.getOrigin() - anchor.getOrigin();
     if (!(std::hypot(delta.x(), delta.y()) <= EvTransition::xy_noise &&
       std::abs(delta.z()) <= EvTransition::rng_noise &&
-      current.getRotation().angleShortestPath(map_anchor_->getRotation()) <= EvTransition::yaw_noise))
+      current.getRotation().angleShortestPath(anchor.getRotation()) <= EvTransition::yaw_noise))
     {
       throw tf2::TransformException("ArUco map registration changed");
     }
+    if (commit && !map_anchor_) map_anchor_ = anchor;
   }
 
   Vector3Stamped resolve_velocity(Vector3Stamped velocity)
@@ -1233,7 +1288,7 @@ private:
           throw tf2::TransformException("ArUco target projection changed");
         }
         setpoint_pose_local_ = std::move(next);
-      } catch (const tf2::TransformException & error) {
+      } catch (const std::runtime_error & error) {
         height_.invalidate("position transform lost");
         throw OffboardError("position_transform_lost", error.what());
       }
@@ -1479,6 +1534,13 @@ private:
     target.active = true;
     target.frame_id = active_target_frame_id_;
     target.marker_id = active_target_marker_id_;
+    if (local_frame_ == "map") {
+      // Report exactly the endpoint validated for this publication. A second
+      // lookup may already reflect a different static map registration.
+      target.position_in_map = setpoint_pose_local_.pose.position;
+      target_pub_->publish(target);
+      return;
+    }
     target.position_in_map.x = NAN;
     target.position_in_map.y = NAN;
     target.position_in_map.z = NAN;
@@ -2074,10 +2136,14 @@ private:
   CommandHistory command_history_;
   HeightGuard height_;
   std::optional<tf2::Transform> map_anchor_;
+  std::optional<TransformStamped> registration_;
+  int64_t registration_epoch_{0};
+  uint64_t registration_revision_{0};
   bool brake_sent_{false};
   uint64_t alignment_seen_{0};
   std::unique_ptr<EvProfile> ev_profile_;
   rclcpp::Subscription<PoseStamped>::SharedPtr aligned_sub_;
+  rclcpp::Subscription<TransformStamped>::SharedPtr registration_sub_;
   const std::string height_session_{
     "height/" + std::to_string(SteadyClock::now().time_since_epoch().count()) + "/"};
   std::optional<SteadyClock::time_point> state_received_, local_position_received_;

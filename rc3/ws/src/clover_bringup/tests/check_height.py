@@ -222,11 +222,13 @@ def exercise(node, stock):
     ground()
     start()
     dynamic = TransformBroadcaster(node)
+    registration = node.create_publisher(TransformStamped, "/vpe_publisher/registration", 10)
     transform.child_frame_id = "aruco_map"
 
     def refresh():
         transform.header.stamp = node.get_clock().now().to_msg()
         dynamic.sendTransform(transform)
+        registration.publish(transform)
 
     timer = node.create_timer(0.05, refresh)
     spin_for(node, 0.2)
