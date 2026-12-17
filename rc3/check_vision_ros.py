@@ -32,9 +32,10 @@ def main():
     from mavros_msgs.srv import CommandBool, SetMode
     from rcl_interfaces.srv import GetParameters
     from rclpy.parameter import Parameter
-    from rclpy.qos import qos_profile_parameter_events
+    from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_parameter_events
     from std_srvs.srv import Trigger
-    from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
+    from tf2_msgs.msg import TFMessage
+    from tf2_ros import TransformBroadcaster
     from check_graph import stop_component, spin_until, spin_for
 
     rclpy.init()
@@ -45,7 +46,19 @@ def main():
     pose = node.create_publisher(PoseStamped, fc + "local_position/pose", 10)
     vision = node.create_publisher(PoseStamped, "/vpe_publisher/aligned_vision", 10)
     registration = node.create_publisher(TransformStamped, "/vpe_publisher/registration", 10)
-    tf, markers = TransformBroadcaster(node), StaticTransformBroadcaster(node)
+    tf = TransformBroadcaster(node)
+    # Jazzy's Python StaticTransformBroadcaster retains the FIRST value
+    # per child. Model the C++ VPE broadcaster, which replaces that value.
+    static_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+    markers = node.create_publisher(TFMessage, "/tf_static", static_qos)
+    received_offsets = []
+
+    def observe_map(message):
+        for item in message.transforms:
+            if item.child_frame_id == "aruco_map":
+                received_offsets.append(item.transform.translation.z)
+
+    node.create_subscription(TFMessage, "/tf_static", observe_map, static_qos)
     height = HeightFixture(node, "example_mock", 0.1, publish_pose=False, manual=True)
     height.odom = False  # Publish the full PX4 pose and covariance below.
     modes, arms, outputs, targets, flags = [], [], [], [], []
@@ -108,11 +121,11 @@ def main():
     def publish_map(stamp, z):
         nonlocal map_position
         map_position = (0.5, -0.5, z)
-        markers.sendTransform([
+        markers.publish(TFMessage(transforms=[
             transform(stamp, "map", "aruco_map", map_position),
             transform(stamp, "aruco_map", "aruco_0", (0.0, 0.0, 0.0)),
             transform(stamp, "aruco_map", "aruco_1", (0.5, 0.25, 0.0)),
-        ])
+        ]))
 
     def wire(stamp, msgid, data):
         msg = Mavlink(magic=253, framing_status=Mavlink.FRAMING_OK, sysid=1, compid=1,
@@ -331,6 +344,7 @@ def main():
         assert targets[-1].active and outputs[-1]
         begin = len(outputs)
         publish_map(node.get_clock().now().to_msg(), 0.6)
+        spin_until(node, lambda: received_offsets[-2:] == [0.0, 0.6], "Test TF was not replaced")
         stopped(begin, "static map -> aruco_map jump under aruco_0")
         publish_map(node.get_clock().now().to_msg(), 0.0)
 
