@@ -1,5 +1,7 @@
 """Replay ST results through the RC3 driver without starting ROS or touching I²C."""
 
+import ctypes as ct
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -13,13 +15,19 @@ class RangeChannelTests(unittest.TestCase):
         self.clock = self.enterContext(patch.object(driver, "time"))
         self.clock.monotonic.return_value = 10.0
         self.api = Mock()
-        publishers = {}
+        self.configure()
+
+    def configure(self, diagnostics=False):
+        self.publishers = {}
 
         def publisher(_type, topic, _qos):
-            publishers[topic] = Mock()
-            return publishers[topic]
+            self.publishers[topic] = Mock()
+            return self.publishers[topic]
 
         def declare(name, default):
+            if name == "publish_diagnostics":
+                self.assertIs(default, False)
+                return SimpleNamespace(value=diagnostics)
             return SimpleNamespace(value=False if name == "hardware_enabled" else default)
 
         # Exercise the actual defaults and minimum-distance policy. Only the ROS
@@ -34,8 +42,10 @@ class RangeChannelTests(unittest.TestCase):
             self.node = driver.VL53L1XNode()
         self.enterContext(patch.object(self.node, "get_clock"))
         self.node._sensor = Mock()
-        self.flight = publishers["/rangefinder/range"].publish
-        self.ground = publishers["/rangefinder/range/ground"].publish
+        self.flight = self.publishers["/rangefinder/range"].publish
+        self.ground = self.publishers["/rangefinder/range/ground"].publish
+        if diagnostics:
+            self.trace = self.publishers["/rangefinder/range/diagnostics"].publish
 
     def read(self, mm, status=0):
         self.api.read.return_value = (
@@ -51,6 +61,115 @@ class RangeChannelTests(unittest.TestCase):
     def publish(self):
         self.node._publish_sample()
         self.node._publish_sample()  # A second wakeup must not replay a sample.
+
+    def reports(self):
+        return [json.loads(c.args[0].data) for c in self.trace.call_args_list]
+
+    def test_trace_is_opt_in_and_uses_the_same_native_result(self):
+        self.assertEqual(set(self.publishers), {"/rangefinder/range", "/rangefinder/range/ground"})
+        self.configure(True)
+        library = Mock()
+        api = driver._STApi(library)
+        library.VL53L1_ClearInterruptAndStartMeasurement.return_value = 0
+
+        def ready(_device, result):
+            ct.cast(result, ct.POINTER(ct.c_uint8)).contents.value = 1
+            return 0
+
+        def read(_device, result):
+            raw = ct.cast(result, ct.POINTER(driver._RangingMeasurement)).contents
+            raw.range_status, raw.distance_mm, raw.stream_count = 3, 10, 255
+            raw.signal_mcps, raw.quality, raw.sigma_mm, raw.ambient_mcps = 16384, 37, 98304, 32768
+            return 0
+
+        library.VL53L1_GetMeasurementDataReady.side_effect = ready
+        library.VL53L1_GetRangingMeasurementData.side_effect = read
+        stamp = driver.Range().header.stamp
+        stamp.sec, stamp.nanosec = 42, 17
+        self.node.get_clock().now().to_msg.return_value = stamp
+        self.node._queue_sample(10., *self.node._read_measurement(api))
+        self.trace.assert_not_called()
+        self.publish()
+        for operation in (api.GetMeasurementDataReady, api.GetRangingMeasurementData,
+                          api.ClearInterruptAndStartMeasurement):
+            operation.assert_called_once()
+        self.flight.assert_not_called()
+        self.ground.assert_called_once()
+        self.assertEqual(self.ground.call_args.args[0].header.stamp, stamp)
+        self.assertEqual(self.reports(), [dict(
+            stamp_ns=42000000017, sequence=1, source="st", channel="ground",
+            reason="near_clipped", range_status=3, distance_mm=10,
+            stream_count=255, stream_state="first", quality=37, signal_mcps=.25,
+            low_signal=True, ambient_mcps=.5, sigma_mm=1.5)])
+
+    def test_rejection_does_not_evict_or_duplicate_a_pending_range(self):
+        self.configure(True)
+        self.read(80)
+        self.read(10, 2)
+        self.publish()
+        self.node._publish_rejected()
+        self.node._publish_rejected()
+        self.read(80, 7)
+        self.node._publish_rejected()
+        self.read(4001)
+        self.node._publish_rejected()
+        self.assertEqual([(r["channel"], r["reason"]) for r in self.reports()], [
+            ("primary", "accepted"), ("suppressed", "signal_failure"),
+            ("suppressed", "wrap_failure"), ("suppressed", "outside_limits")])
+        self.flight.assert_called_once()
+        self.ground.assert_not_called()
+
+    def test_equal_ranges_stream_wrap_repeat_gap_and_restart(self):
+        self.configure(True)
+        for count in (255, 128, 128, 131, 132):
+            if count == 132:
+                self.node._close_sensor()
+                self.node._sensor = Mock()
+            self.api.read.return_value = driver._RangingMeasurement(
+                stream_count=count, distance_mm=10, range_status=0, signal_mcps=65536)
+            self.node.get_clock().now().to_msg.return_value = driver.Range().header.stamp
+            self.node._queue_sample(10., *self.node._read_measurement(self.api))
+            self.publish()
+        self.assertEqual([r["stream_state"] for r in self.reports()],
+                         ["first", "next", "repeated", "gap", "first"])
+        self.assertTrue(all(not r["low_signal"] and r["reason"] == "near" for r in self.reports()))
+        self.assertEqual(self.ground.call_count, 5)
+        self.flight.assert_not_called()
+
+    def test_no_fresh_trace_for_interrupted_superseded_or_expired_results(self):
+        self.configure(True)
+        self.read(None)
+        self.read(90)
+        self.read(10, 3)
+        self.publish()
+        self.read(80)
+        self.read(10, 2)
+        self.clock.monotonic.return_value += .115
+        self.publish()
+        self.node._publish_rejected()
+        self.assertEqual([r["sequence"] for r in self.reports()], [2])
+        self.flight.assert_not_called()
+        self.ground.assert_called_once()
+
+    def test_wrapper_metadata_unavailable_and_failed_read_does_not_replay(self):
+        self.configure(True)
+        wrapper = self.node._sensor
+        wrapper.get_distance.return_value = 10
+        wrapper.get_status.return_value = 0
+        wrapper.get_range_status.return_value = 3
+        self.node.get_clock().now().to_msg.return_value = driver.Range().header.stamp
+        self.node._queue_sample(10., *self.node._read_measurement(None))
+        self.publish()
+        wrapper.get_distance.assert_called_once()
+        wrapper.get_range_status.assert_called_once()
+        wrapper.get_status.return_value = -1
+        with self.assertRaises(OSError):
+            self.node._read_measurement(None)
+        self.publish()
+        record, = self.reports()
+        self.assertEqual((record["source"], record["range_status"]), ("wrapper", 3))
+        for key in ("quality", "signal_mcps", "stream_count", "low_signal"):
+            self.assertIsNone(record[key])
 
     def test_st_status_and_distance_select_at_most_one_channel(self):
         for mm, ground, flight in (

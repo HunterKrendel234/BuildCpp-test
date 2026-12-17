@@ -4,11 +4,11 @@ test "$(uname -m)" = aarch64
 . /etc/os-release
 test "$ID:$VERSION_ID" = ubuntu:24.04
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-upstream=3021fa819b061b7ed5794aa458fbb4238d63f946
+upstream=e042783f5394fad8b5307f8bb4536150844c79b0
 archive="$RUNNER_TEMP/rc3.tar.gz"
 src="$RUNNER_TEMP/rc3"
 curl -fsS --retry 3 "https://codeload.github.com/HunterKrendel234/CloverOS/tar.gz/$upstream" -o "$archive"
-echo "980daaa750fdab37b414d52927ddfa82a6555046ab945b6f13ba997268b1c7ec  $archive" | sha256sum --strict --status -c -
+echo "46362665510915efd7b5e004e6c316a008edec2578428bb909274293bc52f088  $archive" | sha256sum --strict --status -c -
 mkdir "$src" "$RUNNER_TEMP/out"
 # Only public upstream paths used by the build and offline compatibility checks.
 paths=('ws/src/*' 'system/bin/*' system/clover-growroot system/clover-show system/clover-wifi-manager.py

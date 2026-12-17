@@ -1,7 +1,7 @@
-name: RC4 EKF2 ARM64 isolation
+name: EKF2 ground initialization and compatibility on ARM64
 on:
   push:
-    branches: ['bench/rc4-autoarm-3021fa8']
+    branches: ['bench/ekf2-range-init']
 
 permissions:
   contents: read
@@ -18,14 +18,14 @@ jobs:
       github.event.repository.private == false &&
       github.event.repository.fork == false &&
       github.event_name == 'push' && github.actor_id == '122013461' &&
-      github.ref == 'refs/heads/bench/rc4-autoarm-3021fa8'
+      github.ref == 'refs/heads/bench/ekf2-range-init'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Verify the stock RC4 and three v0.24 examples
+      - name: Verify the CloverOS revision and three v0.24 examples
         run: bash rc3/source.sh
       - name: Prepare ARM64 Jazzy with the RC4 Cyclone DDS backport
         run: |
@@ -39,3 +39,31 @@ jobs:
           docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges \
             -v "$PWD/ci:/ci:ro" -v "$PWD/rc3:/bench:ro" -v "$RUNNER_TEMP/rc3:/src" \
             -w /src/ws rc3-jazzy:bench bash /bench/test.sh
+  estimator:
+    if: >-
+      github.repository == 'HunterKrendel234/BuildCpp-test' &&
+      github.repository_id == '1498815931' &&
+      github.event.repository.private == false &&
+      github.event.repository.fork == false &&
+      github.event_name == 'push' && github.actor_id == '122013461' &&
+      github.ref == 'refs/heads/bench/ekf2-range-init'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check public PX4 source and run the offline estimator experiment
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          version=1c8ab2a0d7db2d14a6f320ebd8766b5ffaea28fa
+          src="$RUNNER_TEMP/px4"
+          archive="$RUNNER_TEMP/px4.tar.gz"
+          curl -fsS --retry 3 "https://codeload.github.com/PX4/PX4-Autopilot/tar.gz/$version" -o "$archive"
+          echo "cea38c92756ca6eee2cdf8c7a50ef6dc559cf75b1a8889636826b200321ef238  $archive" | sha256sum --strict -c -
+          mkdir "$src"
+          tar -xzf "$archive" -C "$src" --strip-components=1
+          core="$GITHUB_WORKSPACE/rc3/ws/src/clover_core/src"
+          echo "44d09a39f3e2ef85d96989c64e7f0dd828869d30906e2e94c6144bc9a279160d  $core/height_guard.hpp" | sha256sum --strict -c -
+          bash rc3/altitude/build.sh "$src" "$core" "$RUNNER_TEMP/build-ekf"
