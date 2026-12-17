@@ -118,13 +118,15 @@ def main():
         t.transform.rotation.w = 1.0
         return t
 
-    def publish_map(stamp, z):
+    def publish_map(stamp, z, floor=0.0):
         nonlocal map_position
         map_position = (0.5, -0.5, z)
         markers.publish(TFMessage(transforms=[
             transform(stamp, "map", "aruco_map", map_position),
             transform(stamp, "aruco_map", "aruco_0", (0.0, 0.0, 0.0)),
             transform(stamp, "aruco_map", "aruco_1", (0.5, 0.25, 0.0)),
+            transform(stamp, "aruco_map", "floor", (0.0, 0.0, floor)),
+            transform(stamp, "map", "local_floor", (0.5, -0.5, 0.0)),
         ]))
 
     def wire(stamp, msgid, data):
@@ -248,7 +250,7 @@ def main():
         assert result.success, result.message
         arrived("body", (0.5, -0.5, 0.5))
 
-    def stopped(begin, reason):
+    def stopped(begin, reason, expected_z=0.5):
         spin_until(node, lambda: None in outputs[begin:] and not targets[-1].active, reason)
         spin_for(node, 0.45)
         assert not call(ready, Trigger.Request()).success
@@ -256,7 +258,8 @@ def main():
         error = call(telemetry, GetTelemetry.Request(frame_id="navigate_target"))
         assert error.connected and math.isnan(error.z)
         assert outputs[begin:].count(None) == 1 and outputs[-1] is None
-        assert all(p is None or math.dist(p, (0.5, -0.5, 0.5)) < 1e-4 for p in outputs[begin:]), reason
+        assert all(p is None or math.dist(p, (0.5, -0.5, expected_z)) < 1e-4
+                   for p in outputs[begin:]), (reason, outputs[begin:])
         print("Rejected", reason, flush=True)
 
     exe = Path(get_package_prefix("clover_core")) / "lib/clover_core/simple_offboard"
@@ -324,6 +327,8 @@ def main():
         begin, previous = len(outputs), len(targets)
         response = command("aruco_0", 0.0, 0.0, 0.5)
         assert not response.success and "No current ArUco registration" in response.message, response
+        response = command("floor", 0.0, 0.0, 0.5)
+        assert not response.success and "No current ArUco registration" in response.message, response
         response = call(velocity, SetVelocity.Request(frame_id="aruco_map", vx=1.0, yaw=math.nan))
         assert not response.success and "No current ArUco registration" in response.message, response
         spin_until(node, lambda: len(targets) > previous and len(outputs) > begin,
@@ -354,7 +359,22 @@ def main():
             increment, reset_z = delta, jump
             acquire(first=True)
             stopped(begin, f"vision with reset +{delta}, Z change {jump}")
-        assert arms == [True] * 4 and modes == ["OFFBOARD"] * 4, (arms, modes)
+        # A local Show floor is independent of ArUco. Its namesake below
+        # the board inherits registration and cumulative projection limits.
+        new_flight()
+        response = command("local_floor", 0.0, 0.0, 0.5)
+        assert response.success, response.message
+        arrived("local_floor", (0.5, -0.5, 0.5))
+        acquire(first=True)
+        response = command("floor", 0.0, 0.0, 0.5)
+        assert response.success, response.message
+        arrived("floor", (0.5, -0.5, 0.5))
+        publish_map(node.get_clock().now().to_msg(), 0.0, floor=0.06)
+        arrived("floor", (0.5, -0.5, 0.56))
+        begin = len(outputs)
+        publish_map(node.get_clock().now().to_msg(), 0.0, floor=0.12)
+        stopped(begin, "cumulative projection drift in Show floor", expected_z=0.56)
+        assert arms == [True] * 5 and modes == ["OFFBOARD"] * 5, (arms, modes)
     finally:
         stop_component(server)
         node.destroy_node()

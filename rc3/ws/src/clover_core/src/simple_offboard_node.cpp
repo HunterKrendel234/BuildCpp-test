@@ -1145,9 +1145,18 @@ private:
     return pose;
   }
 
-  static bool marker_frame(const std::string & frame)
+  bool marker_frame(std::string frame) const
   {
-    return frame.rfind("aruco_", 0) == 0;
+    // Clever Show's floor can be a child of either map or aruco_map.
+    // Follow the same latest TF ancestry used to resolve the command.
+    for (uint32_t depth = 0; depth < tf2::BufferCore::MAX_GRAPH_DEPTH; ++depth) {
+      if (frame.empty() || frame == local_frame_) return false;
+      if (frame.rfind("aruco_", 0) == 0) return true;
+      std::string parent;
+      if (!tf_buffer_._getParent(frame, tf2::TimePointZero, parent)) return false;
+      frame = std::move(parent);
+    }
+    return true;  // A cyclic graph cannot be used as an independent local frame.
   }
 
   // The surveyed map is static in TF, but VPE can replace its registration
@@ -1277,10 +1286,13 @@ private:
     if (position_control) {
       try {
         auto next = resolve_position(setpoint_position_, setpoint_altitude_);
-        const auto & a = setpoint_pose_local_.pose.position;
+        const auto & a = accepted_projection_;
         const auto & b = next.pose.position;
         const bool xy = marker_frame(setpoint_position_.header.frame_id);
         const bool z = marker_frame(setpoint_altitude_.header.frame_id);
+        if (xy != map_xy_ || z != map_z_) {
+          throw tf2::TransformException("ArUco position parent changed");
+        }
         check_map_locked(xy || z || marker_frame(yaw_frame_id_));
         if ((xy && std::hypot(b.x - a.x, b.y - a.y) > EvTransition::xy_noise) ||
           (z && std::abs(b.z - a.z) > EvTransition::rng_noise))
@@ -1300,6 +1312,9 @@ private:
     if (setpoint_type_ == VELOCITY) {
       try {
         setpoint_velocity_local_ = resolve_velocity(setpoint_velocity_);
+        if (map_velocity_ != marker_frame(setpoint_velocity_.header.frame_id)) {
+          throw tf2::TransformException("ArUco velocity parent changed");
+        }
         check_map_locked(marker_frame(setpoint_velocity_.header.frame_id) ||
           marker_frame(yaw_frame_id_));
       } catch (const std::runtime_error & error) {
@@ -1315,8 +1330,9 @@ private:
       try {
         const auto next_yaw = transform_yaw(
           setpoint_yaw_, yaw_frame_id_, local_frame_, builtin_interfaces::msg::Time{});
-        if (marker_frame(yaw_frame_id_) && std::abs(std::remainder(
-            next_yaw - yaw_local_, 2.0 * M_PI)) > EvTransition::yaw_noise)
+        if ((map_yaw_ != marker_frame(yaw_frame_id_)) ||
+          (map_yaw_ && std::abs(std::remainder(
+            next_yaw - accepted_yaw_, 2.0 * M_PI)) > EvTransition::yaw_noise))
         {
           throw tf2::TransformException("ArUco yaw projection changed");
         }
@@ -1827,9 +1843,13 @@ private:
       if (auto_arm) {
         check_manual_control_locked();
       }
-      const bool map_velocity = next_type == VELOCITY &&
-        (marker_frame(next_velocity.header.frame_id) || marker_frame(next_yaw_frame));
-      const bool guarded = position_control || map_velocity || auto_arm || height_.active();
+      const bool map_xy = position_control && marker_frame(next_position.header.frame_id);
+      const bool map_z = position_control && marker_frame(next_altitude.header.frame_id);
+      const bool map_yaw = next_local_yaw && marker_frame(next_yaw_frame);
+      const bool map_velocity = next_type == VELOCITY && marker_frame(next_velocity.header.frame_id);
+      const bool uses_map = map_xy || map_z || map_yaw || map_velocity ||
+        ((position_control || next_type == VELOCITY) && marker_frame(frame_id));
+      const bool guarded = position_control || uses_map || auto_arm || height_.active();
       if (direct_attitude) {
         height_.end();  // Keep the navigation fault latched.
       } else if (guarded || height_.faulted()) {
@@ -1839,9 +1859,7 @@ private:
           throw std::runtime_error("Height changed while preparing the setpoint");
         }
         try {
-          check_map_locked(map_velocity || (position_control &&
-            (marker_frame(next_position.header.frame_id) || marker_frame(next_altitude.header.frame_id) ||
-            marker_frame(next_yaw_frame))));
+          check_map_locked(uses_map);
         } catch (const tf2::TransformException &) {
           height_.invalidate("unverified ArUco map");
           throw;
@@ -1849,6 +1867,18 @@ private:
         height_.begin();
       }
       const auto publish_stamp = now();
+      // Preserve the projection of each accepted component across timer ticks
+      // and partial commands. Several small map shifts must not accumulate.
+      if (!map_xy_ || std::isfinite(x)) {
+        accepted_projection_.x = next_local_pose.pose.position.x;
+        accepted_projection_.y = next_local_pose.pose.position.y;
+      }
+      if (!map_z_ || std::isfinite(z)) accepted_projection_.z = next_local_pose.pose.position.z;
+      if (next_local_yaw && (!map_yaw_ || std::isfinite(yaw))) accepted_yaw_ = *next_local_yaw;
+      map_xy_ = map_xy;
+      map_z_ = map_z;
+      map_yaw_ = map_yaw;
+      map_velocity_ = map_velocity;
       setpoint_type_ = next_type;
       setpoint_position_ = std::move(next_position);
       setpoint_altitude_ = std::move(next_altitude);
@@ -2053,6 +2083,7 @@ private:
     }
     setpoint_stream_started_.reset();
     map_anchor_.reset();
+    map_xy_ = map_z_ = map_yaw_ = map_velocity_ = false;
     setpoint_type_ = NONE;
     nav_from_sp_flag_ = false;
     wait_armed_ = false;
@@ -2141,6 +2172,9 @@ private:
   CommandHistory command_history_;
   HeightGuard height_;
   std::optional<tf2::Transform> map_anchor_;
+  geometry_msgs::msg::Point accepted_projection_;
+  float accepted_yaw_{0};
+  bool map_xy_{false}, map_z_{false}, map_yaw_{false}, map_velocity_{false};
   std::optional<TransformStamped> registration_;
   int64_t registration_epoch_{0};
   uint64_t registration_revision_{0};
