@@ -29,11 +29,11 @@ def verify_router(node, peer):
 
     isolated()
     assert peer.getsockname()[0] == "127.0.0.1"
-    seen = {}
+    seen = {331: [], 132: []}
 
     def capture(msg):
         if msg.msgid in (331, 132) and msg.sysid == msg.compid == 1:
-            seen[msg.msgid] = msg
+            seen[msg.msgid].append(msg)
 
     sub = node.create_subscription(Mavlink, "/uas1/mavlink_source", capture, qos_profile_sensor_data)
     try:
@@ -47,22 +47,38 @@ def verify_router(node, peer):
         struct.pack_into("<f", odom, 104, 0.0025)
         struct.pack_into("<BBBB", odom, 228, 1, 12, 13, 8)
         distance = struct.pack("<IHHHBBBB", 20000, 0, 400, 8, 0, 0, 25, 1)
-        for seq, (msgid, data, extra) in enumerate(((331, odom, 91), (132, distance, 85))):
-            body = bytes([len(data), 0, 0, seq, 1, 1]) + msgid.to_bytes(3, "little") + data
-            crc = 0xffff
-            for byte in body + bytes([extra]):
-                b = byte ^ (crc & 0xff)
-                b ^= (b << 4) & 0xff
-                crc = (crc >> 8) ^ (b << 8) ^ (b << 3) ^ (b >> 4)
-            peer.sendto(b"\xfd" + body + struct.pack("<H", crc), ("127.0.0.1", 14550))
-            while msgid not in seen:
-                assert time.monotonic() < deadline, f"Router did not forward {msgid}"
-                rclpy.spin_once(node, timeout_sec=0.05)
-            msg = seen[msgid]
-            assert msg.framing_status == Mavlink.FRAMING_OK and msg.magic == 253
-            assert msg.header.frame_id == "ep:1000" and msg.header.stamp.sec > 0, msg.header
-            assert msg.len == len(data) and len(msg.payload64) == (len(data) + 7) // 8
-            assert bytes(msg.payload64)[:msg.len] == data
+        # A graph match can precede data delivery to the new best-effort reader.
+        # Exercise a 10 Hz stream over UDP and require three successive frames
+        # of each kind with advancing FCU timestamps within the original deadline.
+        sent = {}
+        for i in range(50):
+            struct.pack_into("<Q", odom, 0, 20_000_000 + i * 100_000)
+            distance = struct.pack("<I", 20000 + i * 100) + distance[4:]
+            for j, (msgid, data, extra) in enumerate(((331, odom, 91), (132, distance, 85))):
+                seq = 2 * i + j
+                sent[seq] = (msgid, bytes(data))
+                body = bytes([len(data), 0, 0, seq, 1, 1]) + msgid.to_bytes(3, "little") + data
+                crc = 0xffff
+                for byte in body + bytes([extra]):
+                    b = byte ^ (crc & 0xff)
+                    b ^= (b << 4) & 0xff
+                    crc = (crc >> 8) ^ (b << 8) ^ (b << 3) ^ (b >> 4)
+                peer.sendto(b"\xfd" + body + struct.pack("<H", crc), ("127.0.0.1", 14550))
+            until = min(deadline, time.monotonic() + 0.1)
+            while time.monotonic() < until:
+                rclpy.spin_once(node, timeout_sec=0.01)
+            if all(len(group) >= 3 for group in seen.values()) or time.monotonic() >= deadline:
+                break
+        for msgid, group in seen.items():
+            assert len(group) >= 3, f"Router only forwarded {len(group)} packets of type {msgid}"
+            assert all(b.seq == a.seq + 2 for a, b in zip(group, group[1:])), msgid
+            for msg in group:
+                expected, data = sent[msg.seq]
+                assert msgid == expected
+                assert msg.framing_status == Mavlink.FRAMING_OK and msg.magic == 253
+                assert msg.header.frame_id == "ep:1000" and msg.header.stamp.sec > 0, msg.header
+                assert msg.len == len(data) and len(msg.payload64) == (len(data) + 7) // 8
+                assert bytes(msg.payload64)[:msg.len] == data
         print("MAVROS router preserved FCU ODOMETRY and DISTANCE_SENSOR", flush=True)
     finally:
         node.destroy_subscription(sub)
