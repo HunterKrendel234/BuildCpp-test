@@ -14,6 +14,51 @@ def isolated():
         raise RuntimeError("Height tests require assertions and a loopback-only network namespace")
 
 
+def verify_router(node, peer):
+    """Pass actual MAVLink 2 frames through the installed MAVROS router on loopback."""
+    import rclpy
+
+    isolated()
+    assert peer.getsockname()[0] == "127.0.0.1"
+    seen = {}
+
+    def capture(msg):
+        if msg.msgid in (331, 132) and msg.sysid == msg.compid == 1:
+            seen[msg.msgid] = msg
+
+    sub = node.create_subscription(Mavlink, "/uas1/mavlink_source", capture, qos_profile_sensor_data)
+    try:
+        deadline = time.monotonic() + 5.0
+        while not sub.get_publisher_count():
+            assert time.monotonic() < deadline, "Missing UAS router"
+            rclpy.spin_once(node, timeout_sec=0.05)
+        odom = bytearray(232)
+        struct.pack_into("<Q", odom, 0, 20_000_000)
+        struct.pack_into("<ff", odom, 16, -0.08, 1.0)
+        struct.pack_into("<f", odom, 104, 0.0025)
+        struct.pack_into("<BBBB", odom, 228, 1, 12, 13, 8)
+        distance = struct.pack("<IHHHBBBB", 20000, 0, 400, 8, 0, 0, 25, 1)
+        for seq, (msgid, data, extra) in enumerate(((331, odom, 91), (132, distance, 85))):
+            body = bytes([len(data), 0, 0, seq, 1, 1]) + msgid.to_bytes(3, "little") + data
+            crc = 0xffff
+            for byte in body + bytes([extra]):
+                b = byte ^ (crc & 0xff)
+                b ^= (b << 4) & 0xff
+                crc = (crc >> 8) ^ (b << 8) ^ (b << 3) ^ (b >> 4)
+            peer.sendto(b"\xfd" + body + struct.pack("<H", crc), ("127.0.0.1", 14550))
+            while msgid not in seen:
+                assert time.monotonic() < deadline, f"Router did not forward {msgid}"
+                rclpy.spin_once(node, timeout_sec=0.05)
+            msg = seen[msgid]
+            assert msg.framing_status == Mavlink.FRAMING_OK and msg.magic == 253
+            assert msg.header.frame_id == "ep:1000" and msg.header.stamp.sec > 0, msg.header
+            assert msg.len == len(data) and len(msg.payload64) == (len(data) + 7) // 8
+            assert bytes(msg.payload64)[:msg.len] == data
+        print("MAVROS router preserved FCU ODOMETRY and DISTANCE_SENSOR", flush=True)
+    finally:
+        node.destroy_subscription(sub)
+
+
 class HeightFixture:
     def __init__(self, node, mavros="mavros", z=1.0, publish_pose=True, manual=False):
         isolated()

@@ -290,7 +290,6 @@ public:
     arming_client_ = create_client<mavros_msgs::srv::CommandBool>(topic("cmd/arming"));
     set_mode_client_ = create_client<mavros_msgs::srv::SetMode>(topic("set_mode"));
 
-    position_pub_ = create_publisher<PoseStamped>(topic("setpoint_position/local"), 1);
     position_raw_pub_ = create_publisher<PositionTarget>(topic("setpoint_raw/local"), 1);
     attitude_pub_ = create_publisher<PoseStamped>(topic("setpoint_attitude/attitude"), 1);
     attitude_raw_pub_ = create_publisher<mavros_msgs::msg::AttitudeTarget>(
@@ -478,6 +477,10 @@ private:
 
   void check_height_locked()
   {
+    if (timed_out(state_, state_timeout_) || stamp_ns(state_.header) > now().nanoseconds()) {
+      height_.invalidate("stale FCU heartbeat stamp");
+      throw OffboardError("state_watchdog_timeout", "Stale FCU heartbeat stamp");
+    }
     if (const auto * error = height_.problem(height_time(), !state_.armed)) {
       if (height_.active() && !height_.faulted()) height_.invalidate(error);
       throw OffboardError("height_reference_invalid", error);
@@ -491,8 +494,12 @@ private:
       std::lock_guard<std::mutex> lock(telemetry_mutex_);
       command_history_.observe(
         state_, state, receipt_age(state_received_) > state_timeout_.seconds(), land_only_in_offboard_);
-      height_.state(!state.connected, !state.armed, state.mode == "OFFBOARD",
+      const auto stamp = stamp_ns(state.header);
+      const auto stamp_valid = stamp > 0 && stamp <= now().nanoseconds() &&
+        !timed_out(state, state_timeout_);
+      height_.state(!state.connected || !stamp_valid, !state.armed, state.mode == "OFFBOARD",
         !state_.connected || receipt_age(state_received_) > state_timeout_.seconds());
+      if (state_.armed && !state.armed) height_.invalidate("FCU disarmed");
       previous = state_;
       state_ = state;
       state_received_ = SteadyClock::now();
@@ -760,6 +767,7 @@ private:
   {
     const auto age = receipt_age(state_received_);
     if (age > state_timeout_.seconds()) {
+      if (height_.active()) height_.invalidate("FCU heartbeat lost");
       RCLCPP_WARN(get_logger(),
         "MAVROS state callback age %.3f s (limit %.3f s, matched publishers %zu)",
         age, state_timeout_.seconds(), state_sub_->get_publisher_count());
@@ -886,7 +894,7 @@ private:
     check_height_locked();
     if (!wait_armed_ || setpoint_type_ == NONE || command_history_.transition_interrupted ||
       (state.mode != "OFFBOARD" &&
-      !(allow_prestream && preoffboard_mode_ && state.mode == *preoffboard_mode_)))
+      !(allow_prestream && !state.armed && preoffboard_mode_ && state.mode == *preoffboard_mode_)))
     {
       throw OffboardError("transition_aborted", "OFFBOARD transition was cancelled");
     }
@@ -1155,7 +1163,9 @@ private:
     }
 
     if (setpoint_type_ == POSITION) {
-      position_msg_ = setpoint_pose_local_;
+      // For a Show "arm" frame, hold the captured start until the FCU
+      // confirms armed OFFBOARD, just as for navigate.
+      position_msg_ = wait_armed_ ? nav_start_ : setpoint_pose_local_;
       tf2::Quaternion q;
       q.setRPY(0.0, 0.0, yaw_local_);
       position_msg_.pose.orientation = tf2::toMsg(q);
@@ -1163,17 +1173,23 @@ private:
 
     if (position_control) {
       position_msg_.header.stamp = stamp;
-      if (yaw_type_ == YAW_ANGLE || yaw_type_ == TOWARDS) {
-        position_pub_->publish(position_msg_);
+      // One publisher and one MAVROS queue for position, yaw rate and
+      // invalidation. Separate position/raw subscriptions can reorder them.
+      PositionTarget target;
+      target.header = position_msg_.header;
+      target.coordinate_frame = PositionTarget::FRAME_LOCAL_NED;
+      target.type_mask = PositionTarget::IGNORE_VX | PositionTarget::IGNORE_VY |
+        PositionTarget::IGNORE_VZ | PositionTarget::IGNORE_AFX |
+        PositionTarget::IGNORE_AFY | PositionTarget::IGNORE_AFZ;
+      if (yaw_type_ == YAW_RATE_MODE) {
+        target.type_mask |= PositionTarget::IGNORE_YAW;
+        target.yaw_rate = setpoint_rates_.z;
       } else {
-        position_raw_msg_.type_mask = PositionTarget::IGNORE_VX |
-          PositionTarget::IGNORE_VY | PositionTarget::IGNORE_VZ |
-          PositionTarget::IGNORE_AFX | PositionTarget::IGNORE_AFY |
-          PositionTarget::IGNORE_AFZ | PositionTarget::IGNORE_YAW;
-        position_raw_msg_.yaw_rate = setpoint_rates_.z;
-        position_raw_msg_.position = position_msg_.pose.position;
-        position_raw_pub_->publish(position_raw_msg_);
+        target.type_mask |= PositionTarget::IGNORE_YAW_RATE;
+        target.yaw = yaw_local_;
       }
+      target.position = position_msg_.pose.position;
+      position_raw_pub_->publish(target);
       if (!setpoint_tf_.child_frame_id.empty() &&
         rclcpp::Time(setpoint_tf_.header.stamp, get_clock()->get_clock_type()) < stamp)
       {
@@ -1476,6 +1492,9 @@ private:
       }
 
       std::unique_lock<std::recursive_mutex> lock(control_mutex_);
+      if (!target_active_ && !target_frame_.empty() && frame_id == target_frame_) {
+        throw std::runtime_error("No active navigation target");
+      }
       if (std::isfinite(yaw_rate) && request_type > RATES && setpoint_type_ == ATTITUDE) {
         throw std::runtime_error("Yaw rate cannot be set in attitude mode.");
       }
@@ -1610,6 +1629,7 @@ private:
       setpoint_pose_local_ = std::move(next_local_pose);
       setpoint_velocity_local_ = std::move(next_local_velocity);
       if (to_auto_arm) {
+        nav_start_ = local;
         setpoint_stream_started_.reset();
         yaw_local_valid_ = false;
       }
@@ -1645,7 +1665,7 @@ private:
       if (std::isfinite(pitch_rate)) setpoint_rates_.y = pitch_rate;
       if (std::isfinite(thrust)) setpoint_thrust_ = thrust;
 
-      wait_armed_ = auto_arm;
+      wait_armed_ = to_auto_arm;
       command_history_.transition_interrupted = false;
       preoffboard_mode_.reset();
       if (auto_arm && state.mode != "OFFBOARD") {
@@ -1669,7 +1689,7 @@ private:
       publish_state();
       lock.unlock();
 
-      if (auto_arm) {
+      if (to_auto_arm) {
         try {
           offboard_and_arm();
           std::lock_guard<std::recursive_mutex> final_lock(control_mutex_);
@@ -1801,7 +1821,8 @@ private:
       if (height_.active() && height_.faulted() && is_position_control(setpoint_type_) &&
         setpoint_stream_started_ && !wait_armed_ && !land_request_pending_ &&
         !command_history_.transition_interrupted && state_.connected && state_.armed &&
-        state_.mode == "OFFBOARD" && receipt_age(state_received_) <= state_timeout_.seconds())
+        state_.mode == "OFFBOARD" && receipt_age(state_received_) <= state_timeout_.seconds() &&
+        !timed_out(state_, state_timeout_) && stamp_ns(state_.header) <= now().nanoseconds())
       {
         try {
           check_manual_control_locked();
@@ -1942,7 +1963,7 @@ private:
   rclcpp::CallbackGroup::SharedPtr service_group_, timer_group_, telemetry_group_, range_group_, tf_group_;
   rclcpp::Client<mavros_msgs::srv::CommandBool>::SharedPtr arming_client_;
   rclcpp::Client<mavros_msgs::srv::SetMode>::SharedPtr set_mode_client_;
-  rclcpp::Publisher<PoseStamped>::SharedPtr position_pub_, attitude_pub_;
+  rclcpp::Publisher<PoseStamped>::SharedPtr attitude_pub_;
   rclcpp::Publisher<PositionTarget>::SharedPtr position_raw_pub_;
   rclcpp::Publisher<mavros_msgs::msg::AttitudeTarget>::SharedPtr attitude_raw_pub_;
   rclcpp::Publisher<mavros_msgs::msg::Thrust>::SharedPtr thrust_pub_;

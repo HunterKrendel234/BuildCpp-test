@@ -14,7 +14,7 @@ from clover_show.animation import Frame
 from clover_show.client import CloverShowNode, SequenceRunner
 from clover_show.ros_control import CloverControl
 from geometry_msgs.msg import PoseStamped, TransformStamped, TwistStamped
-from mavros_msgs.msg import ManualControl, State
+from mavros_msgs.msg import ManualControl, PositionTarget, State
 from mavros_msgs.srv import SetMode
 import rclpy
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
@@ -22,8 +22,8 @@ from rosgraph_msgs.msg import Clock
 from std_srvs.srv import Trigger
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
-from check_graph import spin_for, spin_until, stop_component
-from height_fixture import HeightFixture
+from check_graph import is_position_yaw, spin_for, spin_until, stop_component
+from height_fixture import HeightFixture, isolated
 
 
 def check_show_rejection(node, heartbeat, targets, setpoints, set_position):
@@ -50,7 +50,8 @@ def check_show_rejection(node, heartbeat, targets, setpoints, set_position):
         recent = [p for p in setpoints if start <= p.header.stamp.sec * 10**9 + p.header.stamp.nanosec
                   < start + 250_000_000]
         assert targets[-1].active and targets[-1].position_in_map.x == 2.0
-        assert recent and all(p.pose.position.x == 2.0 for p in recent), recent
+        assert recent and all(is_position_yaw(p) and p.position.x == 2.0 and p.position.z == 1.0
+                              for p in recent), recent
         print(f"{show.runner.last_task}: active x=2, {len(recent)} setpoints in 250 ms, land calls=0",
               flush=True)
 
@@ -139,7 +140,9 @@ def check_goals(node):
     # fixed until the first query for the next goal, as with a delayed pose.
     targets = []
     setpoints = []
-    node.create_subscription(PoseStamped, "/mock_fcu/setpoint_position/local", setpoints.append, 30)
+    legacy = []
+    node.create_subscription(PositionTarget, "/mock_fcu/setpoint_raw/local", setpoints.append, 30)
+    node.create_subscription(PoseStamped, "/mock_fcu/setpoint_position/local", legacy.append, 30)
     node.create_subscription(NavTarget, "/simple_offboard/target", targets.append,
                              QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
     spin_until(node, lambda: targets and targets[-1].active, "No active target")
@@ -164,13 +167,15 @@ def check_goals(node):
     # Use a fixed position, not an interpolated navigate trajectory.
     response = call(set_position, SetPosition.Request(x=2.0, z=1.0, frame_id="map"))
     assert response.success, response.message
-    spin_until(node, lambda: setpoints and setpoints[-1].pose.position.x == 2.0, "No position stream")
+    spin_until(node, lambda: setpoints and setpoints[-1].position.x == 2.0, "No position stream")
+    assert is_position_yaw(setpoints[-1]) and setpoints[-1].position.z == 1.0, setpoints[-1]
     check_show_rejection(node, heartbeat, targets, setpoints, set_position)
 
     heartbeat.mode = "POSCTL"
     publish_state()
     spin_until(node, lambda: not targets[-1].active, "Target stayed active after pilot takeover")
     spin_for(node, 0.1)  # Drain messages already queued by DDS.
+    assert all(is_position_yaw(p) for p in setpoints), "Unexpected velocity request on pilot takeover"
     setpoints.clear()
     spin_for(node, 0.25)
     assert not setpoints, "Setpoints continued after pilot takeover"
@@ -210,12 +215,14 @@ def check_goals(node):
     assert not response.success and "timed out" in response.message, response
     spin_until(node, lambda: targets[-1].active and targets[-1].position_in_map.x == 3.0,
                "Queued request did not reach the server")
-    spin_until(node, lambda: setpoints and setpoints[-1].pose.position.x == 3.0, "Missing late setpoint")
+    spin_until(node, lambda: setpoints and setpoints[-1].position.x == 3.0, "Missing late setpoint")
+    assert is_position_yaw(setpoints[-1]) and setpoints[-1].position.z == 1.0, setpoints[-1]
     print("Serialized requests: expired client wait, late target x=3, no Busy", flush=True)
     heartbeat.connected = False
     publish_state()
     spin_until(node, lambda: not targets[-1].active, "Target survived FCU disconnect")
     spin_for(node, 0.1)
+    assert all(is_position_yaw(p) for p in setpoints), "Unexpected velocity request after disconnect"
     setpoints.clear()
     spin_for(node, 0.25)
     assert not setpoints, "Setpoints continued after FCU disconnect"
@@ -287,6 +294,7 @@ def check_goals(node):
     height.close()
     spin_until(node, lambda: not call(get_telemetry, GetTelemetry.Request()).connected,
                "Expired heartbeat still reports a connected FCU")
+    assert not legacy, "Position command duplicated on a separate MAVROS queue"
 
 
 def check_land_waits(node):
@@ -301,21 +309,23 @@ def check_land_waits(node):
                "Missing clock or state subscriber")
     heartbeat = State(connected=True, armed=True, mode="OFFBOARD")
     heartbeat.header.stamp.sec = 42
+    last_clock = heartbeat.header.stamp
     running_since = None
     height = None
 
     def publish():
+        nonlocal last_clock
         # /clock and the telemetry topics have independent DDS subscriptions.
         # Stamp each sample with a tick that the mock has already published.
-        sample_stamp = heartbeat.header.stamp
+        heartbeat.header.stamp = last_clock
         if running_since is not None:
             elapsed = time.monotonic_ns() - running_since
-            heartbeat.header.stamp = Clock().clock
-            heartbeat.header.stamp.sec, heartbeat.header.stamp.nanosec = divmod(42_000_000_000 + elapsed, 10**9)
-        clock.publish(Clock(clock=heartbeat.header.stamp))
+            last_clock = Clock().clock
+            last_clock.sec, last_clock.nanosec = divmod(42_000_000_000 + elapsed, 10**9)
+        clock.publish(Clock(clock=last_clock))
         state.publish(heartbeat)
         if running_since is not None:
-            height.send(sample_stamp)
+            height.send(heartbeat.header.stamp)
 
     def mode_seen():
         future = telemetry.call_async(GetTelemetry.Request(frame_id="base_link"))
@@ -437,6 +447,7 @@ def check_land_waits(node):
 
 
 def main():
+    isolated()
     executable = Path(get_package_prefix("clover_core")) / "lib/clover_core/simple_offboard"
     rclpy.init()
     try:

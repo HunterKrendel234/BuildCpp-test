@@ -35,7 +35,19 @@ from sensor_msgs.msg import Image, Range
 from tf2_msgs.msg import TFMessage
 
 from check_flow import check_flow_frames
-from height_fixture import HeightFixture
+from height_fixture import HeightFixture, isolated, verify_router
+
+
+IGNORE_ACCEL = PositionTarget.IGNORE_AFX | PositionTarget.IGNORE_AFY | PositionTarget.IGNORE_AFZ
+POSITION = IGNORE_ACCEL | PositionTarget.IGNORE_VX | PositionTarget.IGNORE_VY | PositionTarget.IGNORE_VZ
+POSITION_YAW = POSITION | PositionTarget.IGNORE_YAW_RATE
+POSITION_RATE = POSITION | PositionTarget.IGNORE_YAW
+ZERO_VELOCITY = (IGNORE_ACCEL | PositionTarget.IGNORE_PX | PositionTarget.IGNORE_PY | PositionTarget.IGNORE_PZ |
+                 PositionTarget.IGNORE_YAW | PositionTarget.IGNORE_YAW_RATE)
+
+
+def is_position_yaw(sample):
+    return sample.coordinate_frame == PositionTarget.FRAME_LOCAL_NED and sample.type_mask == POSITION_YAW
 
 
 def stop_component(child):
@@ -121,6 +133,40 @@ def check_mavros_flow(node, peer, reliable):
         assert (duration, range_age, distance, temperature, quality) == (33333, 0, -1.0, 0, 123)
         np.testing.assert_allclose((x, y, gx, gy, gz), (0.125, -0.25, 0.03125, -0.0625, -0.5),
                                    atol=1e-6, rtol=0)
+    finally:
+        node.destroy_publisher(publisher)
+
+
+def check_mavros_raw(node, peer, reliable):
+    """Verify SET_POSITION_TARGET_LOCAL_NED on the isolated UDP peer."""
+    isolated()
+    assert peer.getsockname()[0] == "127.0.0.1"
+    publisher = node.create_publisher(PositionTarget, "/mavros/setpoint_raw/local", reliable)
+    try:
+        spin_until(node, publisher.get_subscription_count, "Missing MAVROS raw setpoint subscriber")
+        # Wire masks are fixed by MAVLink. Enforce the mask and coordinates
+        # independently of the values defined in the ROS message.
+        for mask, wire_mask in ((POSITION_YAW, 0x9F8), (POSITION_RATE, 0x5F8), (ZERO_VELOCITY, 0xDC7)):
+            sample = PositionTarget(coordinate_frame=PositionTarget.FRAME_LOCAL_NED, type_mask=mask)
+            sample.header.stamp = node.get_clock().now().to_msg()
+            sample.header.frame_id = "map"
+            if mask != ZERO_VELOCITY:
+                sample.position.x, sample.position.y, sample.position.z = 1.25, -2.0, 0.75
+                if mask == POSITION_YAW:
+                    sample.yaw = 0.25
+                else:
+                    sample.yaw_rate = 0.375
+            publisher.publish(sample)
+            _, *fields, actual_mask, system, component, frame = read_mavlink(
+                peer, 84, "<I11fHBBB", time.monotonic() + 5.0)
+            assert (actual_mask, system, component, frame) == (wire_mask, 1, 1, 1), (
+                actual_mask, system, component, frame)
+            ned = (0.0, 0.0, 0.0) if mask == ZERO_VELOCITY else (-2.0, 1.25, -0.75)
+            # MAVROS transforms ENU position and yaw and negates yaw rate,
+            # even for ignored fields. Velocity and acceleration remain zero.
+            np.testing.assert_allclose(fields, (*ned, *(0.0,) * 6, np.pi / 2 - sample.yaw, -sample.yaw_rate),
+                                       atol=1e-6, rtol=0)
+        print("MAVROS msg 84: position/yaw, position/yaw rate and zero velocity passed", flush=True)
     finally:
         node.destroy_publisher(publisher)
 
@@ -360,7 +406,7 @@ def check_retained_states(node, latched):
 
 def check_offboard_stop(node, state_pub, reliable):
     received = []
-    sub = node.create_subscription(PositionTarget, "/mavros/setpoint_raw/local", received.append, reliable)
+    sub = node.create_subscription(PositionTarget, "/mavros/setpoint_raw/local", received.append, 30)
     clock = node.create_publisher(Clock, "/clock", qos_profile_sensor_data)
     client = node.create_client(SetVelocity, "/set_velocity")
     assert client.wait_for_service(timeout_sec=5.0)
@@ -409,8 +455,8 @@ def check_offboard_stop(node, state_pub, reliable):
     active = []
     active_sub = node.create_subscription(NavTarget, "/simple_offboard/target",
                                           lambda goal: active.append(goal.active), reliable)
-    positions = []
-    position_sub = node.create_subscription(PoseStamped, "/mavros/setpoint_position/local", positions.append, reliable)
+    legacy = []
+    position_sub = node.create_subscription(PoseStamped, "/mavros/setpoint_position/local", legacy.append, reliable)
     position_client = node.create_client(SetPosition, "/set_position")
     assert position_client.wait_for_service(timeout_sec=5.0)
     height = HeightFixture(node, manual=True)
@@ -419,8 +465,8 @@ def check_offboard_stop(node, state_pub, reliable):
     def advance(stamp):
         state.header.stamp = stamp
         clock.publish(Clock(clock=stamp))
-        state_pub.publish(state)
         spin_for(node, 0.01)
+        state_pub.publish(state)
         height.send(stamp)
         spin_for(node, 0.04)
 
@@ -441,19 +487,26 @@ def check_offboard_stop(node, state_pub, reliable):
             target.header.stamp.sec == 1020 and target.transform.translation.x == x
             for target in targets), f"Goal x={x} was lost at ROS time 1020")
 
-    spin_until(node, lambda: active and active[-1] and positions and positions[-1].pose.position.x == 2.0,
+    spin_until(node, lambda: active and active[-1] and received and received[-1].position.x == 2.0,
                "Second goal was not actively streamed before clock rollback")
+    assert all(is_position_yaw(p) and p.position.z == 1.0 and p.yaw == 0.0 for p in received), received
     advance(Time(seconds=1015).to_msg())
     spin_until(node, lambda: not active[-1], "Clock rollback did not invalidate the active goal", timeout=0.2)
-    assert not any(p.header.stamp.sec == 1015 for p in positions), "Old goal streamed on a new time base"
-    positions.clear()
+    spin_for(node, 0.05)
+    after = [p for p in received if p.header.stamp.sec == 1015]
+    assert len(after) <= 1, "Repeated commands after rollback"
+    for p in after:
+        assert p.coordinate_frame == PositionTarget.FRAME_LOCAL_NED and p.type_mask == ZERO_VELOCITY, p
+        assert (p.velocity.x, p.velocity.y, p.velocity.z) == (0.0, 0.0, 0.0), p
+    received.clear()
     targets.clear()
     for step in range(1, 10):
         advance(Time(seconds=1015, nanoseconds=step * 50_000_000).to_msg())
     result = set_position(3.0)
     assert not result.success, "A fresh request bypassed the clock reset while still armed"
     spin_for(node, 0.1)
-    assert not positions and not targets and not active[-1], "Old navigation resumed after clock recovery"
+    assert not received and not targets and not active[-1], "Old navigation resumed after clock recovery"
+    assert not legacy, "Position command duplicated on a separate MAVROS queue"
 
     height.close()
     node.destroy_client(position_client)
@@ -465,6 +518,7 @@ def check_offboard_stop(node, state_pub, reliable):
 
 
 def main():
+    isolated()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mavros", action="store_true", help="Check MAVROS with the image's GeographicLib datasets")
     parser.add_argument("--pose-cov", action="store_true", help="Exercise optional covariance output")
@@ -543,6 +597,8 @@ def main():
                     rclpy.spin_once(node, timeout_sec=0.1)
                 check_mavros_parameters(node)
                 check_mavros_flow(node, peer, reliable)
+                check_mavros_raw(node, peer, reliable)
+                verify_router(node, peer)
                 range_pub = node.create_publisher(Range, range_topic, qos_profile_sensor_data)
                 try:
                     spin_until(node, range_pub.get_subscription_count, "Rangefinder endpoint did not match MAVROS")

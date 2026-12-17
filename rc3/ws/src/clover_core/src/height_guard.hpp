@@ -41,7 +41,7 @@ public:
     if (lost || new_connection) {
       invalidate("FCU link changed");
     }
-    if (!lost && disarmed && !offboard && fault_) {
+    if (!lost && disarmed && !offboard && fault_ && !active_) {
       // Only a new, connected disarmed heartbeat can acknowledge the fault.
       fault_ = nullptr;
       active_ = false;
@@ -214,11 +214,13 @@ private:
 
   void observe(Time now)
   {
-    if (problem(now, false) || !consistent()) {
-      if (since_) {
-        since_.reset();
-        ++revision_;
-      }
+    const auto * reason = problem(now, false);
+    if (reason && active_ && !fault_ && pose_.stamp && primary_.stamp && echo_.stamp && odom_.stamp) {
+      invalidate(reason);
+    } else if (reason || !consistent()) {
+      // Departing the ground window during normal flight is not a change
+      // of reference. Disarmed commands recheck the full window at commit.
+      since_.reset();
     } else if (!since_) {
       since_ = now;
       anchor_range_ = range_m_;
