@@ -52,7 +52,23 @@ public:
     // Clover4 MPC_Z_P, capped by the requested speed, MPC_TKO_SPEED
     // and MPC_Z_VEL_MAX_DN. This is the outer loop only.
     if (pending() || !std::isfinite(speed) || speed <= 0.) return command_ = 0.;
-    command_ = std::clamp(1.2 * error(), -std::min(speed, 1.), std::min(speed, 1.5));
+    constexpr double position_p = 1.2;  // MPC_Z_P
+    constexpr double velocity_p = 4.8;  // MPC_Z_VEL_P_ACC
+    double requested = position_p * error();
+    if (goal_ > 0. && goal_ <= clearance + noise) {
+      // Short first leg. Use the requested transit time, bounded by the
+      // two profile gains. For dv/dt = Kv (u-v) and u = K e - D v the
+      // critical damping condition is Kv (1+D) = 2 sqrt(Kv K).
+      // D is zero at the normal position gain. No height offset is added.
+      const auto k = std::clamp(speed / goal_, position_p, velocity_p);
+      requested = k * error() - (2. * std::sqrt(k / velocity_p) - 1.) * vz_;
+    }
+    if (timeout_seen_ && !recovered_) {
+      // During a low-altitude fallback keep travel within the combined
+      // measurement/quantization budget over the freshness window.
+      speed = std::min(speed, (range_error + quantization) / (max_age * 1e-9));
+    }
+    command_ = std::clamp(requested, -std::min(speed, 1.), std::min(speed, 1.5));
     return command_;
   }
 
@@ -70,7 +86,8 @@ public:
       // The timeout can reset Vz, then Z and Vz in consecutive EKF ticks.
       // Do not infer the affected axis. Validate every axis and the total
       // innovation over the trial, with no position output until confirmed.
-      if (!authorized || !reference_ || change > 3 || !level(a)) return false;
+      if (!authorized || !reference_ || change > 3 || !level(a) ||
+        (change && trial_ && recovered_)) return false;
       if (!trial_) {
         // Only allow the low-altitude timeout and its recovery. The
         // variance pattern is a veto, never an estimator mode flag.
@@ -82,6 +99,13 @@ public:
           timeout_seen_ = true;
         } else {
           if (!timeout_seen_ || recovered_ || change != 1) return false;
+          // A return from the ground fallback must move the estimate
+          // towards the measured floor. Check the post-reset estimate in
+          // the observation's time frame. The echo can lose two integer
+          // centimetres, even when both conversions are correct.
+          const double floor = obs.range * b.cos_tilt + b.vz * ((stamp - obs.range_stamp) * 1e-9);
+          if (residual > 0. || std::abs(b.z - floor) > range_error + quantization ||
+            std::abs(b.z - floor) >= std::abs(a.z + step - floor)) return false;
           recovered_ = true;
         }
         trial_ = Trial{tick, stamp, b.time_usec, obs.echo_ms};
@@ -94,7 +118,8 @@ public:
       t.yaw += b.yaw - a.yaw - dt * (a.yaw_rate + b.yaw_rate) * .5;
       if (!(t.count <= 3 && std::hypot(t.dx, t.dy) <= EvTransition::xy_noise &&
         std::abs(std::atan2(std::sin(t.yaw), std::cos(t.yaw))) <= EvTransition::yaw_noise &&
-        std::abs(t.dz) <= noise && std::abs(b.vz - a.vz) <= noise)) return false;
+        std::abs(t.dz) <= noise + (recovered_ ? quantization : 0.) &&
+        std::abs(b.vz - a.vz) <= noise)) return false;
       if (change) {
         t.after = stamp;
         t.us = b.time_usec;
@@ -103,9 +128,10 @@ public:
         ++t.next;
       }
     }
-    if (std::abs(residual) > noise) return false;
+    if (std::abs(residual) > noise && !(change && trial_ && recovered_)) return false;
     if (!reference_) integrated_ += step;
     travel_ += step;
+    vz_ = b.vz;
     return true;
   }
 
@@ -129,6 +155,8 @@ public:
     } else {
       if (obs.range < minimum) return "lost acquired floor";
       const auto projected = obs.range * o.cos_tilt + o.vz * skew;
+      if (trial_ && recovered_ && std::abs(projected - o.z) > range_error + quantization)
+        return "unconfirmed floor after height transition";
       // Check displacement since the last measurement. A permanent
       // integral of EKF velocity drifts as new observations are fused.
       if (std::abs(projected - *reference_ - travel_) > noise ||
@@ -141,6 +169,10 @@ public:
   bool observe(int64_t stamp, const Px4Odometry & o, const Observation & obs, bool streaming)
   {
     if (streaming && !start_us_ && error() > 0) start_us_ = o.time_usec;
+    // When range arrives first, wait for the corresponding odometry.
+    // Extrapolating with the previous velocity at lift-off would permanently
+    // bias the floor origin and count the same upward step twice.
+    if (obs.range_stamp > stamp) return true;
     if (obs.range >= minimum && obs.range_stamp != range_stamp_) {
       const auto projected = obs.range * o.cos_tilt + o.vz * (stamp - obs.range_stamp) * 1e-9;
       if (!reference_) {
@@ -156,7 +188,11 @@ public:
       if (range_stamp_) {
         const double period = (obs.range_stamp - range_stamp_) * 1e-9;
         demand_ += command_ * period;
-        if (std::abs(obs.range - progress_) > range_error) {
+        // A slowly advancing reflector can move by less than the absolute
+        // accuracy over several readings. A changing range during braking
+        // is evidence of new measurements even when velocity and demand
+        // have opposite signs. The FCU consistency checks still apply.
+        if (std::abs(obs.range - progress_) > 2 * .001) {
           progress_ = obs.range;
           demand_ = 0.;
         }
@@ -170,9 +206,12 @@ public:
         if (obs.range != previous_ ||
           (std::abs(error()) <= .001 && std::abs(o.vz) * period <= .001))
           moving_since_ = 0;
-        if (!moving_since_ && (std::abs(o.vz) * period > 2 * .001 ||
-          std::abs(command_) * (max_age * 1e-9) > range_error))
+        if (!moving_since_ && std::abs(o.vz) * period > 2 * .001)
           moving_since_ = obs.range_stamp;
+        if (obs.range != previous_ || std::abs(command_) * (max_age * 1e-9) <= range_error)
+          requested_since_ = 0;
+        else if (!requested_since_) requested_since_ = range_stamp_;
+        if (requested_since_ && obs.range_stamp - requested_since_ >= max_age) return false;
         if (moving_since_ && obs.range_stamp - moving_since_ >= max_age) return false;
       } else {
         progress_ = obs.range;
@@ -202,9 +241,9 @@ private:
   bool timeout_seen_{false}, recovered_{false};
   std::optional<double> reference_;
   uint64_t start_us_{0};
-  int64_t range_stamp_{0}, moving_since_{0};
+  int64_t range_stamp_{0}, moving_since_{0}, requested_since_{0};
   double origin_, integrated_{}, travel_{}, goal_{};
-  double progress_{}, demand_{}, previous_{};
+  double progress_{}, demand_{}, previous_{}, vz_{};
   double command_{};
 };
 }  // namespace clover_core

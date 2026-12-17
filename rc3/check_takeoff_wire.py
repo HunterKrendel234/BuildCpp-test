@@ -83,6 +83,7 @@ class Wire:
         self.ranges, self.controls, self.ros_controls = [], [], []
         self.pending = deque()
         self.confirmed = 0
+        self.latest = None
 
     def ready(self, rig):
         assert self.process.poll() is None, "MAVROS exited"
@@ -111,6 +112,11 @@ class Wire:
         packet = self.pending.popleft() if self.pending else None
         if packet is not None:
             rig.plant.proc.stdin.write("R %d %d %d\n" % packet)
+        if rig.state.armed and rig.state.mode == "OFFBOARD":
+            # Distinguish a new MAVLink command from a held setpoint.
+            if self.latest == len(self.controls):
+                command = "C"
+            self.latest = len(self.controls)
         row = rig.plant.step(command)
         if packet is not None:
             lo, hi, cm = packet

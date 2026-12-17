@@ -42,7 +42,7 @@ class Row(NamedTuple):
 class Plant:
     """The host PX4 EKF and PositionControl advance by exactly 10 ms per line."""
     def __init__(self, external=False):
-        protocol = "--external" if external else "--interactive"
+        protocol = "--external-ramp" if external else "--interactive"
         self.proc = subprocess.Popen(["/bench-bin/plant", protocol, "3000", "10"],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      text=True, bufsize=1, start_new_session=True)

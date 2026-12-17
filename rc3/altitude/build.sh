@@ -71,7 +71,7 @@ failure=0
 test "$failure" = 42
 ./plant --baseline 3000 120
 for start in 3000 14000; do
-    for scenario in rise pause drop freeze; do
+    for scenario in rise pause drop freeze ramp ramp-pause ramp-stop; do
         echo "Running plant $scenario at $start ms"
         ./plant "--$scenario" "$start" > "$scenario-$start.csv"
     done

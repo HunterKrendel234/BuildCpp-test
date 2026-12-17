@@ -1321,14 +1321,16 @@ private:
       brake_once_locked();
       return;
     }
-    if (alignment_seen_ != height_.alignments()) {
+    if (alignment_seen_ != height_.alignments() ||
+      floor_seen_ != height_.floor_confirmations()) {
       alignment_seen_ = height_.alignments();
+      floor_seen_ = height_.floor_confirmations();
       if (setpoint_type_ == NAVIGATE || setpoint_type_ == NAVIGATE_GLOBAL) {
         nav_start_ = local_position_;
         nav_start_.header.stamp = stamp;
         if (height_.floor_active()) floor_leg_z_ = height_.floor_error();
       }
-      RCLCPP_INFO(get_logger(), "Revalidated visual alignment and local height");
+      RCLCPP_INFO(get_logger(), "Revalidated navigation reference");
     }
     if (position_control) {
       try {
@@ -2194,6 +2196,7 @@ private:
       brake_sent_ = false;
       height_.end();
       alignment_seen_ = height_.alignments();
+      floor_seen_ = height_.floor_confirmations();
     }
     setpoint_stream_started_.reset();
     map_anchor_.reset();
@@ -2288,6 +2291,7 @@ private:
   HeightGuard height_;
   bool near_takeoff_{false};
   double floor_leg_z_{};
+  uint64_t floor_seen_{0};
   std::optional<tf2::Transform> map_anchor_;
   std::map<std::string, tf2::Transform> registered_frames_;
   geometry_msgs::msg::Point accepted_projection_;

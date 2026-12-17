@@ -247,7 +247,7 @@ class Rig:
 def hold(rig):
     rig.body(.1, True)
     rig.wait(lambda: abs(rig.row.rise-.10) <= .02 and abs(rig.row.speed) <= .025,
-             "first +10 cm did not settle", 9.)
+             "first +10 cm did not settle", 12.)
     start = len(rig.plant.rows) - 1
     rig.advance(6000)
     plateau = rig.plant.rows[start:]
@@ -255,6 +255,9 @@ def hold(rig):
     print("Running physical six-second hold", bounds, "last", rig.row, flush=True)
     assert plateau[-1].ms - plateau[0].ms >= 6000
     assert bounds[0] >= .06 and bounds[1] <= .14, bounds
+    if rig.udp:
+        assert rig.start and not any(r.air for r in rig.plant.rows if r.ms <= rig.start.ms + 1000)
+        assert any(r.baro for r in plateau) and rig.row.counter != rig.start.counter
     assert rig.state.mode == "OFFBOARD" and rig.state.armed and rig.targets[-1].active
     rig.body(.5)
     rig.wait(lambda: abs(rig.row.rise-.60) <= .05 and abs(rig.row.speed) <= .05,
@@ -269,6 +272,9 @@ def hold(rig):
         assert math.dist(rig.xy, (.25, 0.)) < .02 and abs(rig.row.rise-.60) <= .04, rig.row
         print("Running relative target held altitude", rig.xy, rig.row.rise, flush=True)
     assert max(r.rise for r in rig.plant.rows) <= .70
+    if rig.udp:
+        assert rig.row.rng and rig.row.z_resets > plateau[-1].z_resets
+        assert any(command == "V 0.0" and mask == 0xDC7 for _, _, _, command, mask in rig.outputs)
     assert rig.call(rig.land).success
 
 

@@ -6,6 +6,8 @@
 #include "height_guard.hpp"
 #include <modules/mc_pos_control/PositionControl/ControlMath.cpp>
 #include <modules/mc_pos_control/PositionControl/PositionControl.cpp>
+#include <lib/hysteresis/hysteresis.cpp>
+#include <modules/mc_pos_control/Takeoff/Takeoff.cpp>
 
 #include <algorithm>
 #include <array>
@@ -51,6 +53,14 @@ class Plant {
   std::shared_ptr<Ekf> ekf=std::make_shared<Ekf>();
   SensorSimulator sim{ekf};
   PositionControl control;
+  Takeoff takeoff;
+  bool ramp{};
+  bool landed{true},ground_contact{true};
+  int release_ms{-1};
+  vehicle_local_position_setpoint_s stored{};
+  uint8_t last_vz_count{},last_z_count{};
+  int last_target{-1},adjustments{},lift_ms{-1};
+  float max_adjustment{},max_blend{};
   double h{},v{},a{};
   int first, floor, ms{100}, mm{};
   bool selected{}, due{}, air{}, experimental{};
@@ -65,20 +75,89 @@ class Plant {
                    ekf->get_velD_reset_count()+ekf->get_posNE_reset_count()+ekf->get_posD_reset_count());
   }
 
-  double acceleration(Input in) {
-    if (std::isnan(in.z) && std::isnan(in.vz)) return 0.;
+  // Host adaptation of MulticopterPositionControl::Run, vertical OFFBOARD
+  // path. Ground reaction is ideal, departure uses thrust thresholds only.
+  void update_limits(PositionControlStates &state,vehicle_local_position_setpoint_s &target,
+                     bool updated) {
+    float dz=0.f,dvz=0.f;
+    uint8_t cz=0,cvz=0;
+    ekf->get_posD_reset(&dz,&cz);
+    ekf->get_velD_reset(&dvz,&cvz);
+    if (updated) {
+      stored=target;
+      last_target=ms;
+    } else {
+      if (last_target<0) throw std::runtime_error("no stored input");
+      if (cvz!=last_vz_count && std::isfinite(stored.vz)) {
+        stored.vz+=dvz;
+        ++adjustments;
+        max_adjustment=std::max(max_adjustment,std::abs(dvz));
+      }
+      if (cz!=last_z_count) stored.z+=dz;
+    }
+    last_z_count=cz;
+    last_vz_count=cvz;
+    const bool want=landed && ms-last_target<1000 &&
+      (stored.z<state.position(2) || stored.vz<0.f);
+    takeoff.updateTakeoffState(true,landed,want,3.f,false,uint64_t(ms)*1000);
+    const auto phase=takeoff.getTakeoffState();
+    const bool flying=phase>=TakeoffState::flight;
+    if (updated && !flying) control.setHoverThrust(hover);
+    if (updated && (phase<TakeoffState::rampup || (flying && ground_contact))) {
+      stored.x=stored.y=stored.z=stored.vx=stored.vy=stored.vz=NAN;
+      stored.acceleration[0]=stored.acceleration[1]=0.f;
+      stored.acceleration[2]=100.f;
+      control.resetIntegral();
+    }
+    target=stored;
+    const float up=takeoff.updateRamp(dt,3.f);
+    control.setVelocityLimits(12.f,std::min(up,3.f),1.f);
+    control.setThrustLimits(flying?.12f:0.f,1.f);
+    control.setTiltLimit(math::radians(flying?45.f:12.f));
+    const float derivative=ekf->getVerticalPositionDerivative();
+    if (!std::isfinite(target.z) && std::isfinite(target.vz) &&
+        std::abs(target.vz)>FLT_EPSILON && std::isfinite(derivative)) {
+      const float weight=std::min(std::abs(target.vz)/.7f,1.f);
+      const float mixed=derivative*weight+state.velocity(2)*(1.f-weight);
+      max_blend=std::max(max_blend,std::abs(mixed-state.velocity(2)));
+      state.velocity(2)=mixed;
+    }
+  }
+
+  double acceleration(Input in,bool updated) {
+    if (updated && std::isnan(in.z) && std::isnan(in.vz)) {
+      if (ramp) {
+        takeoff.updateTakeoffState(false,!air,false,3.f,false,uint64_t(ms)*1000);
+        control.resetIntegral();
+        last_target=-1;
+        if (!air) landed=ground_contact=true;
+      }
+      return 0.;
+    }
     PositionControlStates state{};
     state.position(2)=ekf->getPosition()(2);
     state.velocity(2)=ekf->getVelocity()(2);
     state.acceleration(2)=-float(a);
-    control.setState(state);
     vehicle_local_position_setpoint_s target{};
     target.z=-in.z;
     target.vz=-in.vz;
     for (auto &value : target.acceleration) value=NAN;
+    if (ramp) update_limits(state,target,updated);
+    control.setState(state);
     control.setInputSetpoint(target);
     if (!control.update(dt)) throw std::runtime_error("invalid control input");
     control.getLocalPositionSetpoint(target);
+    // Level departure branch, MulticopterLandDetector.cpp. In this host
+    // experiment normalized thrust is applied without attitude/actuator lag.
+    // No hover-thrust estimator. Landing hysteresis is not simulated.
+    if (ramp) {
+      const float throttle=-target.thrust[2];
+      if (throttle>.12f+(hover-.12f)*.3f) ground_contact=false;
+      if (landed && throttle>.12f+(hover-.12f)*.1f) {
+        landed=false;
+        release_ms=ms+10;
+      }
+    }
     // Level vehicle with ideal instantaneous force, normalized at hover.
     return (-target.thrust[2]/hover-1.)*CONSTANTS_ONE_G;
   }
@@ -86,8 +165,8 @@ class Plant {
 public:
   Guard guard;
   explicit Plant(int first_ms,int floor_mm,bool enable=false,Fault stimulus=Fault::None,
-                 bool wait_for_wire=false):
-      first(first_ms),floor(floor_mm),experimental(enable),external(wait_for_wire),fault(stimulus) {
+                 bool wait_for_wire=false,bool use_ramp=false):
+      ramp(use_ramp),first(first_ms),floor(floor_mm),experimental(enable),external(wait_for_wire),fault(stimulus) {
     if (first<200 || first>21900 || first%100 || floor<1 || floor>4000)
       throw std::invalid_argument("invalid start or floor");
     auto params=ekf->getParamHandle();
@@ -115,6 +194,9 @@ public:
     control.setHorizontalThrustMargin(.3f);
     control.setTiltLimit(math::radians(45.f));
     control.setHoverThrust(hover);
+    takeoff.setSpoolupTime(1.f);
+    takeoff.setTakeoffRampTime(3.f);
+    takeoff.generateInitialRampValue(4.8f);
     if (experimental) guard.near_takeoff(true);
     guard.state(false,true,false,true);
     while (ms<22000) step({});
@@ -134,15 +216,21 @@ public:
     return true;
   }
 
-  void step(Input in) {
-    a=acceleration(in);
+  void step(Input in,bool updated=true) {
+    a=acceleration(in,updated || !ramp);
+    const double v0=v;
     h+=v*dt+.5*a*dt*dt;
     v+=a*dt;
-    if (h<=0) { h=0.; v=0.; a=0.; }
+    if (h<=0) {
+      // Preserve the vertical impulse at contact in the ramp model's IMU.
+      h=0.; v=0.; a=ramp ? -v0/dt : 0.;
+    }
     air=h>0;
     ms+=10;
-    ekf->set_in_air_status(air);
-    ekf->set_vehicle_at_rest(!air);
+    if (air && lift_ms<0) lift_ms=ms;
+    const bool in_air=ramp ? !landed : air;
+    ekf->set_in_air_status(in_air);
+    ekf->set_vehicle_at_rest(!in_air);
     sim._imu.setData(Vector3f{0.f,0.f,float(-CONSTANTS_ONE_G-a)},Vector3f{});
     sim._baro.setData(122.2f+float(h));
     const bool drop=fault==Fault::Drop && ms>=24500 && ms<26100;
@@ -204,6 +292,10 @@ public:
   unsigned resets() const { return counter(); }
   unsigned z_resets() const { return ekf->get_posD_reset_count(); }
   bool using_baro() const { return ekf->control_status_flags().baro_hgt; }
+  void ramp_stats() const {
+    std::cerr << "release_ms=" << release_ms << " lift_ms=" << lift_ms << " vz_updates=" << adjustments
+              << " max_delta_vz=" << max_adjustment << " max_blend=" << max_blend << '\n';
+  }
   void emit() const {
     const auto flags=ekf->control_status_flags();
     const int cm=external ? wire_cm : int(ReturnRange::mavros(reading));
@@ -251,22 +343,26 @@ static void require(bool ok,const char *reason) {
 // Velocity-only experiment. All feedback comes from the same guard object
 // used for admission. Physical height and private EKF flags are assertions
 // and trace outputs only. A 40 ms setpoint interval spans four plant ticks.
-int guarded(int first,int floor,bool pause,Fault fault) {
-  Plant p(first,floor,true,fault);
+int guarded(int first,int floor,bool pause,Fault fault,bool ramp=false,bool interrupt=false) {
+  Plant p(first,floor,true,fault,false,ramp);
   if (const char *why=p.guard.diagnostic(p.now(),true))
     throw std::runtime_error(std::string("not ready: ")+why);
   p.guard.begin_floor();
   require(p.guard.active() && p.guard.floor_active(),"no ground-relative control session");
   p.guard.position_stream(true);
   p.guard.state(false,false,true,false);
-  p.guard.floor_target(pause ? .1 : .6);
+  p.guard.floor_target(pause && !interrupt ? .1 : .6);
+  const int resume=ramp ? 350 : 225;
+  const int steps=ramp && pause ? 650 : 450;
+  int interrupt_ms=-1;
+  double low=INFINITY,high=-INFINITY;
   int stopped=-1,holds=0,commands=0,brakes=0;
   const unsigned initial_z=p.z_resets();
   double peak=0.,pause_height=0.;
   bool baro=false;
   const char *reason=nullptr;
   std::cout << "ms,h_true,v_true,z,vz,variance,mm,counter,z_resets,baro,error,command,verify,stopped\n";
-  for (int step=0;step<450;++step) {
+  for (int step=0;step<steps;++step) {
     const auto now=p.now();
     const char *problem=p.guard.problem(now,false);
     if (stopped<0 && problem) {
@@ -282,7 +378,11 @@ int guarded(int first,int floor,bool pause,Fault fault) {
       require(p.guard.faulted() && !p.guard.active() && p.guard.problem(now,false),
               "floor command resumed after failure");
     } else {
-      if (pause && step==225) {
+      if (interrupt && step<resume && interrupt_ms<0 && p.guard.floor_travel()>=.1) {
+        interrupt_ms=p.time_ms();
+        p.guard.floor_target(.1);
+      }
+      if (pause && step==resume) {
         pause_height=p.height();
         p.guard.floor_target(.6);
       }
@@ -304,9 +404,18 @@ int guarded(int first,int floor,bool pause,Fault fault) {
     // On failure the isolated plant holds the last, zero velocity command.
     // This does not model Commander or a change of mode on stream loss.
     for (int k=0;k<4;++k) {
-      p.step({NAN,speed});
+      p.step({NAN,speed},k==0);
       peak=std::max(peak,p.height());
+      if (ramp && pause && step>=resume-150 && step<resume) {
+        low=std::min(low,p.height());
+        high=std::max(high,p.height());
+      }
     }
+  }
+  if (ramp) {
+    p.ramp_stats();
+    if (pause) std::cerr << "interrupt_ms=" << interrupt_ms << " plateau_min=" << low
+                         << " plateau_max=" << high << '\n';
   }
   std::cerr << "first_ms=" << first << " commands=" << commands << " holds=" << holds
             << " pause_m=" << pause_height << " final_m=" << p.height()
@@ -321,7 +430,12 @@ int guarded(int first,int floor,bool pause,Fault fault) {
             !p.guard.verifying() && !p.guard.problem(p.now(),false),"failed active floor stream");
     require(std::abs(p.height()-.6)<=.05 && std::abs(p.velocity())<.05 &&
             std::abs(p.guard.floor_error())<.05,"closed-loop rise did not settle");
+    if (ramp) require(peak<=.70,"excessive peak height");
     if (pause) {
+      if (ramp) {
+        require(!interrupt || interrupt_ms>=22000,"interrupt did not occur");
+        require(low>=.08 && high<=.12 && high>=low,"unstable six-second plateau");
+      }
       require(std::abs(pause_height-.1)<=.05 && holds>0 && baro && p.z_resets()>initial_z,
               "pause did not exercise the height transition");
     }
@@ -329,8 +443,8 @@ int guarded(int first,int floor,bool pause,Fault fault) {
   return 0;
 }
 
-int interactive(int first,int floor,bool external=false) {
-  Plant p(first,floor,false,Fault::None,external);
+int interactive(int first,int floor,bool external=false,bool ramp=false) {
+  Plant p(first,floor,false,Fault::None,external,ramp);
   p.emit();
   std::string line;
   while (std::getline(std::cin,line)) {
@@ -338,6 +452,12 @@ int interactive(int first,int floor,bool external=false) {
     std::string cmd,extra;
     if (!(parser>>cmd)) return 2;
     if (cmd=="Q") return 0;
+    if (cmd=="C" && ramp) {
+      if (parser>>extra) return 2;
+      p.step({},false);
+      p.emit();
+      continue;
+    }
     if (cmd=="R") {
       int low,high,cm;
       if (!(parser>>low>>high>>cm) || parser>>extra || !p.receive(low,high,cm)) return 2;
@@ -364,12 +484,17 @@ int main(int argc,char **argv) {
     const int floor=argc>3 ? std::stoi(argv[3]) : 10;
     if (argc>1 && std::string(argv[1])=="--interactive") return interactive(first,floor);
     if (argc>1 && std::string(argv[1])=="--external") return interactive(first,floor,true);
+    if (argc>1 && std::string(argv[1])=="--external-ramp") return interactive(first,floor,true,true);
+    if (argc>1 && std::string(argv[1])=="--ramp") return guarded(first,floor,false,Fault::None,true);
+    if (argc>1 && std::string(argv[1])=="--ramp-pause") return guarded(first,floor,true,Fault::None,true);
+    if (argc>1 && std::string(argv[1])=="--ramp-stop") return guarded(first,floor,true,Fault::None,true,true);
     if (argc>1 && std::string(argv[1])=="--baseline") return baseline(first,floor);
     if (argc>1 && std::string(argv[1])=="--rise") return guarded(first,floor,false,Fault::None);
     if (argc>1 && std::string(argv[1])=="--pause") return guarded(first,floor,true,Fault::None);
     if (argc>1 && std::string(argv[1])=="--drop") return guarded(first,floor,false,Fault::Drop);
     if (argc>1 && std::string(argv[1])=="--freeze") return guarded(first,floor,false,Fault::Freeze);
-    std::cerr << "plant --baseline|--interactive|--external|--rise|--pause|--drop|--freeze [first_ms] [floor_mm]\n";
+    std::cerr << "plant --baseline|--interactive|--external|--rise|--pause|--drop|--freeze|"
+                 "--ramp|--ramp-pause|--ramp-stop|--external-ramp [first_ms] [floor_mm]\n";
     return 2;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

@@ -243,6 +243,7 @@ public:
   bool faulted() const { return fault_ != nullptr; }
   bool verifying() const { return transition_.pending() || (floor_ && floor_->pending()); }
   bool verifying_floor() const { return floor_ && floor_->pending(); }
+  uint64_t floor_confirmations() const { return floor_confirmations_; }
   void near_takeoff(bool enabled) { near_ = enabled; }
   bool proximity() const { return near_ && (range_m_ < near_limit || echo_m_ < near_limit); }
   bool floor_active() const { return floor_.has_value(); }
@@ -349,7 +350,10 @@ private:
         invalidate("floor reference acquisition failed");
         return;
       }
-      if (pending && !floor_->pending()) ++revision_;
+      if (pending && !floor_->pending()) {
+        ++revision_;
+        ++floor_confirmations_;
+      }
     }
     if (transition_.pending()) {
       if (reason || !transition_.check(now.tick, now.ros, odom_.stamp, last_, observation())) {
@@ -385,6 +389,7 @@ private:
   }
   EvTransition transition_;
   std::optional<FloorControl> floor_;
+  uint64_t floor_confirmations_{0};
   bool near_{false};
   uint64_t alignments_{0};
   bool position_stream_{false};
