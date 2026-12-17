@@ -113,6 +113,33 @@ def read_mavlink(peer, message_id, layout, deadline):
     raise AssertionError(f"MAVLink message {message_id} did not arrive on loopback")
 
 
+def check_distance_quantization(node, peer, publisher):
+    """Verify the estimator model's first hop with the actual Jazzy plugin.
+
+    Only synthetic float32 test vectors in a disposable, loopback-only graph.
+    No sensor topics are read or relayed. Nothing is sent back to MAVROS.
+    """
+    isolated()
+    assert peer.getsockname()[0] == "127.0.0.1"
+    assert publisher.topic_name == "/flight_test/range"
+    for lower, mm, wire_min, wire_range in (
+        (0.0, 10, 0, 0), (0.05, 8, 5, 0), (0.05, 10, 5, 0),
+        (0.05, 28, 5, 2), (0.05, 49, 5, 4), (0.05, 50, 5, 5),
+        (0.05, 120, 5, 11)
+    ):
+        msg = Range()
+        msg.header.stamp = node.get_clock().now().to_msg()
+        msg.radiation_type = Range.INFRARED
+        msg.field_of_view = 0.471239
+        msg.min_range, msg.max_range, msg.range = lower, 4.0, mm / 1000.0
+        publisher.publish(msg)
+        # Extension byte 38 is signal_quality. An omitted trailing zero
+        # in MAVLink 2 also denotes unknown signal quality.
+        _, *fields = read_mavlink(peer, 132, "<IHHHBBBB24xB", time.monotonic() + 5.0)
+        assert fields == [wire_min, 400, wire_range, 0, 1, 25, 1, 0], (lower, mm, fields)
+        print("Range conversion", lower, mm, fields, flush=True)
+
+
 def check_mavros_flow(node, peer, reliable):
     publisher = node.create_publisher(OpticalFlowRad, "/mavros/px4flow/raw/send", reliable)
     try:
@@ -662,6 +689,7 @@ def main():
                     _, *fields = read_mavlink(peer, 132, "<IHHHBBBB", time.monotonic() + 5.0)
                     # Metres to cm, LASER, Pi sensor ID, PITCH_270, covariance in cm².
                     assert fields == [0, 400, 5, 0, 1, 25, 1], fields
+                    check_distance_quantization(node, peer, range_pub)
                 finally:
                     node.destroy_publisher(range_pub)
                 with urlopen("http://127.0.0.1:8080/", timeout=5) as response:

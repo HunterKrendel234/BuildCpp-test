@@ -55,8 +55,7 @@ static Decision classify(Path path, Sample s, int previous) {
     const bool sequence = s.count >= 0 && (previous < 0 ||
        s.count == (previous == 255 ? 128 : previous + 1));
     if (!sequence) { d.primary = d.estimator = false; }
-    // A clipped reading never becomes a valid measurement. Only a separate
-    // negative control below explores what accepting clipped results would do.
+    // A clipped sample is excluded even when the numeric range is positive.
     if (sequence && d.ground && s.status == 0) d.estimator = true;
   }
   return d;
@@ -99,7 +98,7 @@ struct Case {
 struct Run {
   int first_rng{-1}, ground_rng{}, before{}, after{}, final_rng{};
   int inputs{}, zero_cm{}, ground_ok{}, near_decoded{}, fault_ms{-1};
-  int invalidations{}, stuck_ms{-1};
+  int invalidations{}, selected{}, ekf_inputs{};
   double z0{}, sigma0{}, max_residual{};
   uint64_t fingerprint{1469598103934665603ULL};
   void add(int v) { fingerprint = (fingerprint ^ static_cast<unsigned>(v)) * 1099511628211ULL; }
@@ -128,7 +127,8 @@ static Run run(Case c, int begin_ms) {
   Guard guard;
   guard.state(false,true,false,true);
   Run r;
-  int previous=-1, count=0;
+  int previous=-1, count=0, last_update=-1;
+  bool selected=false;
   double prev_z{},prev_v{};
   bool started=false;
   unsigned previous_reset=0;
@@ -163,26 +163,36 @@ static Run run(Case c, int begin_ms) {
         case Input::SameCode: if (s.mm<50) s.mm=8; break;
         // Indistinguishable from a genuine stationary reading. The simulated
         // physical cause is different, no extra ground truth reaches the observer.
-        case Input::AnotherSurface: if (!air) s.mm=10; break;
+        case Input::AnotherSurface: if (!air || h<0.1) s.mm=10; break;
         default: break;
       }
       d=classify(c.path,s,previous);
       previous=s.count;
     }
+    // Single downward uORB instance, fresh local reception, one generation per
+    // update. EKF2::UpdateRangeSample consumes the first generation selecting
+    // the instance. It reselects after more than one second without an update.
+    if (selected && !d.estimator && i-last_update>1000) selected=false;
+    const bool feed=d.estimator && selected;
     if (d.estimator) {
-      sim._rng.setLimits(Wire::rx(d.lower_limit),Wire::rx(4.f));
-      sim._rng.setData(Wire::rx(d.metres),Wire::quality(0));
-      sim.startRangeFinder();
+      if (!selected) ++r.selected;
+      selected=true;
+      last_update=i;
       if (!air) {
         ++r.inputs;
         if (Wire::cm(d.metres)==0) ++r.zero_cm;
       }
+    }
+    if (feed) {
+      if (!air) ++r.ekf_inputs;
+      sim._rng.setLimits(Wire::rx(d.lower_limit),Wire::rx(4.f));
+      sim._rng.setData(Wire::rx(d.metres),Wire::quality(0));
+      sim.startRangeFinder();
     } else sim.stopRangeFinder();
     sim.runMicroseconds(10000);
     auto status=ekf->control_status_flags();
     const unsigned ms=unsigned(sim.getTime()/1000);
     if (r.first_rng<0 && status.rng_hgt) r.first_rng=int(ms);
-    if (r.stuck_ms<0 && status.rng_stuck) r.stuck_ms=int(ms);
     auto now=Guard::Time{Guard::Clock::time_point{}+milliseconds(ms),int64_t(ms)*1000000};
     if (d.ground) guard.invalidate("near-only rangefinder sample",now);
     if (d.primary) guard.range(now,now.ros,d.metres);
@@ -232,7 +242,7 @@ static Run run(Case c, int begin_ms) {
       }
     }
     prev_z=z; prev_v=v;
-    if (air && previous_reset!=ekf->get_posD_reset_count()) ++r.after;
+    if (air) r.after+=static_cast<uint8_t>(ekf->get_posD_reset_count()-previous_reset);
     previous_reset=ekf->get_posD_reset_count();
     r.final_rng=status.rng_hgt;
   }
@@ -244,9 +254,9 @@ static Run run(Case c, int begin_ms) {
     if (c.gap_ms>350) check(r.invalidations==1,"lost range did not trip");
   }
   if (c.floor_mm==120 && c.input!=Input::Normal) check(!started,"bad evidence accepted");
-  std::printf("%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.5f,%.5f,%d,%d,%d,%.5f\n",
+  std::printf("%s,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%.5f,%.5f,%d,%d,%d,%d,%.5f\n",
     c.name,begin_ms,c.gap_ms,r.inputs,r.zero_cm,r.first_rng,r.ground_rng,
-    r.before,r.after,r.final_rng,r.ground_ok,r.z0,r.sigma0,r.stuck_ms,
+    r.before,r.after,r.final_rng,r.ground_ok,r.z0,r.sigma0,r.ekf_inputs,r.selected,
     r.fault_ms,r.invalidations,r.max_residual);
   return r;
 }
@@ -260,7 +270,7 @@ int main() {
   check(classify(Path::Observe,{10,0,128,0,true},255).estimator,"count wrap");
   check(!classify(Path::Observe,{10,0,128,0,true},128).estimator,"count replay");
   std::puts("case,first_ms,gap_ms,ground_inputs,zero_cm,first_rng_ms,rng_before,resets_before,"
-            "resets_after,rng_final,ready_polls,z_before_enu,sigma_before,first_stuck_ms,"
+            "resets_after,rng_final,ready_polls,z_before_enu,sigma_before,ekf_inputs_before,selections,"
             "guard_fault_ms,cancellations,max_vertical_residual");
   using P=Path;
   using I=Input;
@@ -279,6 +289,8 @@ int main() {
     auto near=run({"fresh",P::Observe},first);
     auto frozen=run({"frozen_values",P::Observe,I::FrozenMm},first);
     auto blocked=run({"obstruction",P::Observe,I::AnotherSurface},first);
+    check(near.ground_rng && frozen.ground_rng && !frozen.final_rng,"frozen control");
+    check(near.ekf_inputs==near.inputs-1 && near.selected==1,"first generation selection");
     check(near.fingerprint==frozen.fingerprint && near.fingerprint==blocked.fingerprint,
       "ground observations unexpectedly distinguish the physical causes");
     for (auto c : std::vector<Case>{
@@ -301,7 +313,7 @@ int main() {
           (c.input==I::Wrap && c.path!=P::Old) || c.input==I::MissingCount)
         check(a.inputs==0 && !a.ground_rng,"invalid sample used as ground evidence");
       if (c.input==I::Repeated && c.path==P::Observe)
-        check(a.inputs==1 && !a.ground_rng,"repeated sequence used");
+        check(a.inputs==1 && a.ekf_inputs==0 && a.first_rng<0 && !a.ground_rng,"repeated sequence used");
     }
   }
   return 0;
