@@ -1204,9 +1204,8 @@ private:
 
   // Repeated set_position calls must not rebaseline a displaced floor or
   // marker. This projection is a comparison only, never a setpoint.
-  tf2::Vector3 registered_point_locked(const PointStamped & goal)
+  const tf2::Transform & registered_frame_locked(const std::string & frame)
   {
-    const auto & frame = goal.header.frame_id;
     auto it = registered_frames_.find(frame);
     if (it == registered_frames_.end()) {
       tf2::Transform relative;
@@ -1215,7 +1214,20 @@ private:
       tf2::fromMsg(tf.transform, relative);
       it = registered_frames_.emplace(frame, *map_anchor_ * relative).first;
     }
-    return it->second * tf2::Vector3(goal.point.x, goal.point.y, goal.point.z);
+    const auto current = tf_buffer_.lookupTransform(local_frame_, frame, tf2::TimePointZero);
+    check_transform_stamp(current.header);
+    tf2::Quaternion rotation;
+    tf2::fromMsg(current.transform.rotation, rotation);
+    if (!(it->second.getRotation().angleShortestPath(rotation) <= EvTransition::yaw_noise)) {
+      throw tf2::TransformException("ArUco child frame orientation changed");
+    }
+    return it->second;
+  }
+
+  tf2::Vector3 registered_point_locked(const PointStamped & goal)
+  {
+    return registered_frame_locked(goal.header.frame_id) *
+           tf2::Vector3(goal.point.x, goal.point.y, goal.point.z);
   }
 
   Vector3Stamped resolve_velocity(Vector3Stamped velocity)
@@ -1247,7 +1259,8 @@ private:
   // loss timeout with a periodic brake, even when confirmation later fails.
   void brake_once_locked()
   {
-    if (brake_sent_ || !height_.active() || !is_position_control(setpoint_type_) ||
+    if (brake_sent_ || !height_.active() ||
+      (!is_position_control(setpoint_type_) && setpoint_type_ != VELOCITY) ||
       !setpoint_stream_started_ || wait_armed_ || land_request_pending_ ||
       command_history_.transition_interrupted || !state_.connected || !state_.armed ||
       state_.mode != "OFFBOARD" || receipt_age(state_received_) > state_timeout_.seconds() ||
@@ -1333,6 +1346,9 @@ private:
         }
         check_map_locked(marker_frame(setpoint_velocity_.header.frame_id) ||
           marker_frame(yaw_frame_id_));
+        if (map_anchor_ && map_velocity_) {
+          registered_frame_locked(setpoint_velocity_.header.frame_id);
+        }
       } catch (const std::runtime_error & error) {
         height_.invalidate("velocity transform lost");
         throw OffboardError("velocity_transform_lost", error.what());
@@ -1346,6 +1362,7 @@ private:
       try {
         const auto next_yaw = transform_yaw(
           setpoint_yaw_, yaw_frame_id_, local_frame_, builtin_interfaces::msg::Time{});
+        if (map_anchor_ && map_yaw_) registered_frame_locked(yaw_frame_id_);
         if ((map_yaw_ != marker_frame(yaw_frame_id_)) ||
           (map_yaw_ && std::abs(std::remainder(
             next_yaw - accepted_yaw_, 2.0 * M_PI)) > EvTransition::yaw_noise))
@@ -1451,6 +1468,7 @@ private:
       position_raw_msg_.yaw = yaw_local_;
       position_raw_msg_.yaw_rate = setpoint_rates_.z;
       position_raw_pub_->publish(position_raw_msg_);
+      brake_sent_ = false;
     }
 
     if (setpoint_type_ == ATTITUDE) {
@@ -1877,6 +1895,8 @@ private:
         }
         try {
           check_map_locked(uses_map);
+          if (map_anchor_ && map_velocity) registered_frame_locked(next_velocity.header.frame_id);
+          if (map_anchor_ && map_yaw) registered_frame_locked(next_yaw_frame);
           if (map_anchor_ && map_xy) {
             const auto xy = registered_point_locked(next_position);
             projection.x = xy.x();

@@ -62,6 +62,7 @@ def main():
     height = HeightFixture(node, "example_mock", 0.1, publish_pose=False, manual=True)
     height.odom = False  # Publish the full PX4 pose and covariance below.
     modes, arms, outputs, targets, flags = [], [], [], [], []
+    velocities = []
     queried = set()
     actual = (0.25, -0.25, 0.1)
     armed_at = None
@@ -107,6 +108,8 @@ def main():
         if msg.type_mask == 0xDC7:
             assert xyz(msg.velocity) == (0.0, 0.0, 0.0)
             outputs.append(None)
+        elif msg.type_mask in (0x9C7, 0x5C7):
+            velocities.append(xyz(msg.velocity))
         else:
             assert msg.type_mask in (0x9F8, 0x5F8), msg
             outputs.append(xyz(msg.position))
@@ -118,14 +121,17 @@ def main():
         t.transform.rotation.w = 1.0
         return t
 
-    def publish_map(stamp, z, floor=0.0):
+    def publish_map(stamp, z, floor=0.0, degrees=0.0):
         nonlocal map_position
         map_position = (0.5, -0.5, z)
+        child = transform(stamp, "aruco_map", "floor", (0.0, 0.0, floor))
+        child.transform.rotation.z = math.sin(math.radians(degrees) / 2)
+        child.transform.rotation.w = math.cos(math.radians(degrees) / 2)
         markers.publish(TFMessage(transforms=[
             transform(stamp, "map", "aruco_map", map_position),
             transform(stamp, "aruco_map", "aruco_0", (0.0, 0.0, 0.0)),
             transform(stamp, "aruco_map", "aruco_1", (0.5, 0.25, 0.0)),
-            transform(stamp, "aruco_map", "floor", (0.0, 0.0, floor)),
+            child,
             transform(stamp, "map", "local_floor", (0.5, -0.5, 0.0)),
         ]))
 
@@ -380,7 +386,32 @@ def main():
         begin = len(outputs)
         publish_map(node.get_clock().now().to_msg(), 0.0, floor=0.12)
         stopped(begin, "cumulative projection drift in Show floor", expected_z=0.56)
-        assert arms == [True] * 5 and modes == ["OFFBOARD"] * 5, (arms, modes)
+        assert not velocities
+        # A change in the orientation of floor can rotate velocity without
+        # changing either the origin or the orientation of aruco_map.
+        for use_velocity in (False, True):
+            publish_map(node.get_clock().now().to_msg(), 0.0)
+            new_flight()
+            acquire(first=True)
+            if use_velocity:
+                client = velocity
+                request = SetVelocity.Request(frame_id="floor", vx=1.0, yaw=math.nan)
+            else:
+                client = position
+                request = SetPosition.Request(frame_id="floor", z=0.5, yaw=0.0)
+            response = call(client, request)
+            assert response.success, response.message
+            publish_map(node.get_clock().now().to_msg(), 0.0, degrees=3)
+            spin_for(node, 0.25)
+            if use_velocity:
+                assert velocities and 0.05 < velocities[-1][1] < 0.06, velocities
+            response = call(client, request)
+            assert response.success, response.message
+            begin = len(outputs)
+            publish_map(node.get_clock().now().to_msg(), 0.0, degrees=6)
+            stopped(begin, f"rotated Show floor, velocity={use_velocity}")
+            assert all(abs(v[1]) < 0.06 for v in velocities), velocities
+        assert arms == [True] * 7 and modes == ["OFFBOARD"] * 7, (arms, modes)
     finally:
         stop_component(server)
         node.destroy_node()
