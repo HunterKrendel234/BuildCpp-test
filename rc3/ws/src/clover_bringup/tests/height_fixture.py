@@ -14,6 +14,15 @@ def isolated():
         raise RuntimeError("Height tests require assertions and a loopback-only network namespace")
 
 
+def echo_cm(r):
+    # MAVROS converts float32 metres using a double divisor and truncates.
+    # PX4 stores float32 metres and truncates its float32 conversion again.
+    def f32(value):
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+    sent = int(f32(r) / 0.01)
+    return int(f32(f32(sent * f32(0.01)) * 100.0))
+
+
 def verify_router(node, peer):
     """Pass actual MAVLink 2 frames through the installed MAVROS router on loopback."""
     import rclpy
@@ -113,7 +122,7 @@ class HeightFixture:
             sample.header.stamp = stamp
             (self.ground if near else self.sensor).publish(sample)
         if self.echo:
-            wire(132, struct.pack("<IHHHBBBB", us // 1000, 0, 400, round(self.range * 100), 0, 0, 25, 1))
+            wire(132, struct.pack("<IHHHBBBB", us // 1000, 0, 400, echo_cm(self.range), 0, 0, 25, 1))
 
     def close(self):
         if self.timer:

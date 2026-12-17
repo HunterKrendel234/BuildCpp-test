@@ -15,19 +15,24 @@ export ROS_DOMAIN_ID=57
 failed=0
 stage() {
   echo "Running $*"
-  "$@" || { echo "FAILED $*"; failed=1; }
+  if "$@"; then
+    echo "Running checks passed for $*"
+  else
+    echo "FAILED $*"
+    failed=1
+  fi
 }
 stage colcon test --return-code-on-test-failure --executor sequential
 stage colcon test-result --verbose
-for package in clover_bringup clover_peripherals clover_compat clover_show; do
-  stage python3 -B -m unittest discover -s "src/$package/tests"
+for package in clover_bringup clover_peripherals clover_compat clover_show clover_web; do
+  # Show tests intentionally remove the ament index to exercise the source fallback.
+  # The ROS graph tests below import the installed packages.
+  PYTHONPATH="$PWD/src/$package:$PYTHONPATH" stage python3 -B -m unittest discover -s "src/$package/tests"
 done
 stage python3 -B /ci/check_legacy_flight.py
 tests=src/clover_bringup/tests
 ROS_DOMAIN_ID=61 stage python3 -B "$tests/check_height.py" --stock
-if test -f src/clover_core/src/height_guard.hpp; then
-  ROS_DOMAIN_ID=62 stage python3 -B "$tests/check_height.py"
-fi
+ROS_DOMAIN_ID=62 stage python3 -B "$tests/check_height.py"
 ROS_DOMAIN_ID=63 stage python3 -B "$tests/check_offboard.py"
 ROS_DOMAIN_ID=64 stage python3 -B "$tests/check_graph.py"
 ROS_DOMAIN_ID=65 stage python3 -B "$tests/check_graph.py" --pose-cov

@@ -87,6 +87,7 @@ class SequenceRunner:
         self._cancelled = False
         self._paused = False
         self._closed = False
+        self.height_session: str | None = None
         self.last_task = "No task"
 
     @property
@@ -95,7 +96,8 @@ class SequenceRunner:
             # A frame failure invalidates a Start already collecting telemetry.
             return self._stop_count + self._failure_count
 
-    def start(self, frames: list[Frame], start_at: float, *, stop_count: int | None = None) -> None:
+    def start(self, frames: list[Frame], start_at: float, *, stop_count: int | None = None,
+              preflight: Callable[[], str] | None = None) -> None:
         if not math.isfinite(start_at):
             raise ValueError("Animation start time must be finite")
         with self._condition:
@@ -119,8 +121,9 @@ class SequenceRunner:
             self._next_at = start_at
             self._cancelled = False
             self._paused = False
-            self.last_task = "No task"
-            self._thread = threading.Thread(target=self._run, name="clever-show-animation", daemon=True)
+            self.last_task = "Checking height" if preflight else "No task"
+            self._thread = threading.Thread(target=self._run, args=(preflight,),
+                                            name="clever-show-animation", daemon=True)
             self._thread.start()
 
     @property
@@ -152,9 +155,14 @@ class SequenceRunner:
             self._paused = False
             self._condition.notify_all()
 
-    def _run(self) -> None:
+    def _run(self, preflight: Callable[[], str] | None) -> None:
         failure = None
+        frame = None
         try:
+            # Keep the TCP reader free for Stop. Check before the absolute
+            # schedule, outside the queue lock, without adding a CSV frame.
+            if preflight and not self.cancelled:
+                self.height_session = preflight()
             for frame in self._frames:
                 with self._condition:
                     while not self._cancelled:
@@ -177,14 +185,16 @@ class SequenceRunner:
         except Exception as exc:
             # A stop during discovery supersedes a failure before submission.
             # Preserve refusals and unknown outcomes of requests already sent.
-            if isinstance(exc, FrameServiceError) and self.cancelled:
+            if (frame is None or isinstance(exc, FrameServiceError)) and self.cancelled:
                 return
-            failure = f"Error {frame.action} #{frame.number}: {exc}"
-            LOG.exception("Animation frame %s failed", frame.number)
+            action = "start" if frame is None else f"{frame.action} #{frame.number}"
+            failure = f"Error {action}: {exc}"
+            LOG.exception("Animation %s failed", action)
         finally:
             with self._condition:
                 # The server polls last_task. Keep the failure visible until the next run.
                 self._frames.clear()
+                self.height_session = None
                 if failure:
                     self._cancelled = True
                     self._failure_count += 1
@@ -424,13 +434,15 @@ class CloverShowNode(Node):
             percent = max(0.0, min(1.0, (voltage / cells - empty) / (charged - empty)))
         return round(voltage, 2), round(percent, 2)
 
-    def height_problem(self) -> str | None:
+    def height_session(self) -> str:
         response = self.control.height_ready()
         if response is None:
-            return "Height readiness unavailable"
+            raise FrameServiceError("Height readiness unavailable")
         if not response.success:
-            return response.message or "Height reference is not ready"
-        return None
+            raise FrameServiceError(response.message or "Height reference is not ready")
+        if not isinstance(response.message, str) or not response.message:
+            raise FrameServiceError("Height session unavailable")
+        return response.message
 
     def selfcheck(self) -> list[str]:
         service_names = (
@@ -449,8 +461,10 @@ class CloverShowNode(Node):
         telemetry = self.control.get_telemetry("body")
         if telemetry is None or not telemetry.connected:
             return failures + ["[FCU connection]: Err: Flight telemetry is not available!"]
-        if problem := self.height_problem():
-            failures.append(f"[Height]: Err: {problem}")
+        try:
+            self.height_session()
+        except FrameServiceError as exc:
+            failures.append(f"[Height]: Err: {exc}")
         for label, values, limit, prefix in (
             ("Linear velocity estimation", (telemetry.vx, telemetry.vy, telemetry.vz), 0.15,
              ("X", "Y", "Z")),
@@ -527,6 +541,14 @@ class CloverShowNode(Node):
         return result
 
     def _dispatch_frame_request(self, key: str, send: Callable, request: Any, deadline: float) -> Any:
+        # A scheduled Start may outlive a complete height loss and recovery.
+        # Recheck once, after discovery, without holding the Stop lock.
+        expected = self.runner.height_session
+        if expected is not None and key in ("navigate", "set_position"):
+            if self.runner.cancelled:
+                raise FrameCancelled()
+            if self.height_session() != expected:
+                raise FrameServiceError("Height reference changed after Start")
         # Discovery can outlast the frame's FCU checks. Serialize only the
         # final check and submission with stop(), never the response wait.
         with self._frame_condition:
@@ -539,6 +561,7 @@ class CloverShowNode(Node):
                 raise FrameServiceError(f"FCU not ready for {key} (mode: {state.mode})")
             if time.monotonic() >= deadline:
                 raise FrameServiceError(f"Service {key} timed out before submission")
+            self.runner.height_session = None
             return send(request)
 
     def execute_frame(self, frame: Frame) -> None:
@@ -1161,14 +1184,12 @@ class ShowNetworkClient:
         self._queue_flight([frame], time.time(), stop_count)
 
     def _queue_flight(self, frames: list[Frame], start_time: float, stop_count: int) -> None:
-        # A previous selfcheck does not authorize Start. The OFFBOARD service checks
-        # again when the scheduled arm, reach_arm or takeoff frame actually runs.
-        if problem := self.node.height_problem():
-            self.node.get_logger().error(f"Cannot start flight: {problem}")
-            return
         state = self.node.connected_state()
         if state and not self.node._emergency and (not state.armed or state.mode == "OFFBOARD"):
-            self.node.runner.start(frames, start_time, stop_count=stop_count)
+            # The OFFBOARD service rechecks when the motion frame runs.
+            motion = any(frame.action not in ("stand", "led_off") for frame in frames)
+            self.node.runner.start(frames, start_time, stop_count=stop_count,
+                                   preflight=self.node.height_session if motion else None)
 
     def _move_animation_start(self) -> None:
         telemetry = self.node.control.get_telemetry(str(self.config.flight_frame_id))

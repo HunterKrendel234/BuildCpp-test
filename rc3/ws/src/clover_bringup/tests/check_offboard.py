@@ -256,6 +256,8 @@ def check_goals(node):
         publish_state()
         spin_until(node, lambda: call(get_telemetry, GetTelemetry.Request(frame_id="base_link")).mode
                    == "OFFBOARD", "Missing initial OFFBOARD")
+        spin_until(node, lambda: call(readiness, Trigger.Request()).success,
+                   "Missing fresh measurements after reconnect")
         requested_modes.clear()
         setpoints.clear()
         transform = TransformStamped()

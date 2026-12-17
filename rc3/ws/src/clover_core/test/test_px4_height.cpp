@@ -82,7 +82,7 @@ TEST(Px4Height, ProjectsAllThreeFrdVelocityComponents)
 
 TEST(Px4Height, RejectsInvalidOdometryAndVisualLoopback)
 {
-  for (const auto offset : {16, 20, 24, 28, 32, 36, 40, 44, 104}) {
+  for (const auto offset : {16, 20, 24, 28, 32, 36, 40, 44, 60, 104}) {
     auto packet = odometry();
     packet.put(offset, std::numeric_limits<float>::quiet_NaN());
     EXPECT_FALSE(decode_px4_odometry(packet));

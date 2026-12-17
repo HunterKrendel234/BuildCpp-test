@@ -159,6 +159,10 @@ public:
   }
 
   uint64_t revision() const { return revision_; }
+  // An unstable ground window cancels scheduled starts. During flight it
+  // must not cancel an in-progress service waiting for an ordinary TF.
+  uint64_t start_revision() const { return start_revision_; }
+  void cancel() { clear(); }
   bool active() const { return active_; }
   bool faulted() const { return fault_ != nullptr; }
   void begin() { active_ = true; }
@@ -194,6 +198,7 @@ private:
   void clear()
   {
     ++revision_;
+    ++start_revision_;
     since_.reset();
     pose_ = odom_ = echo_ = primary_ = {};
   }
@@ -220,7 +225,10 @@ private:
     } else if (reason || !consistent()) {
       // Departing the ground window during normal flight is not a change
       // of reference. Disarmed commands recheck the full window at commit.
-      since_.reset();
+      if (since_) {
+        ++start_revision_;
+        since_.reset();
+      }
     } else if (!since_) {
       since_ = now;
       anchor_range_ = range_m_;
@@ -233,7 +241,7 @@ private:
   Stream pose_, odom_, echo_, primary_;
   std::optional<Time> since_;
   Px4Odometry last_{};
-  uint64_t revision_{0}, start_us_{0};
+  uint64_t revision_{0}, start_revision_{0}, start_us_{0};
   uint32_t echo_ms_{0}, start_ms_{0};
   double local_z_{}, range_m_{}, echo_m_{}, anchor_z_{}, anchor_range_{};
   bool active_{false};

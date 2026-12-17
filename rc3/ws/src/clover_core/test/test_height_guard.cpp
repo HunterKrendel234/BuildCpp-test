@@ -135,10 +135,45 @@ TEST(HeightGuard, DoesNotRecoverInFlightFromHiddenGapsInvalidOrReplayedSamples)
       case 6: sample(g, 2400); break;
       case 7: g.state(true, false, true, false); break;
     }
-    sample(g, 2500);
+    EXPECT_TRUE(g.faulted()) << variant;
+    sample(g, variant == 6 ? 2500 : 2200);
     EXPECT_TRUE(g.faulted()) << variant;
     EXPECT_NE(g.problem(time_at(2500), false), nullptr);
   }
+}
+
+TEST(HeightGuard, MovingOutOfTheGroundWindowDoesNotInvalidateAnArmedTfWait)
+{
+  auto g = ready();
+  const auto revision = g.revision();
+  const auto session = g.start_revision();
+  g.begin();
+  sample(g, 2100, .13, .13);
+  EXPECT_EQ(g.problem(time_at(2100), false), nullptr);
+  EXPECT_NE(g.problem(time_at(2100), true), nullptr);
+  EXPECT_EQ(revision, g.revision());
+  EXPECT_NE(session, g.start_revision());
+}
+
+TEST(HeightGuard, AsynchronousFlightStreamsWithIndependentRates)
+{
+  auto g = ready();
+  g.begin();
+  // Interleave ODOMETRY at about 30 Hz, pose at 20 Hz and range at 10 Hz.
+  for (int i = 1; i <= 3500; ++i) {
+    const auto t = time_at(2000 + i);
+    const double z = .08 + 0.0005 * i;
+    if (i % 33 == 0) g.odometry(t, t.ros, odom(2000 + i, z, 0, .5));
+    if (i % 50 == 0) g.local(t, t.ros, z);
+    if (i % 104 == 0) g.range(t, t.ros, z);
+    if (i % 100 == 0) g.echo(t, t.ros, {static_cast<uint32_t>(12000 + i), z});
+    ASSERT_EQ(g.problem(t, false), nullptr) << i;
+  }
+  const auto next = time_at(5510);
+  g.echo(next, next.ros, {15510, 1.83});
+  EXPECT_FALSE(g.faulted());
+  g.odometry(time_at(5520), next.ros, odom(5520, 1.84, 1, .5));
+  EXPECT_TRUE(g.faulted());
 }
 }  // namespace
 }  // namespace clover_core

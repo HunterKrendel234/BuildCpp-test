@@ -6,7 +6,7 @@ import subprocess
 
 from ament_index_python.packages import get_package_prefix
 from clover_msgs.msg import NavTarget
-from clover_msgs.srv import GetTelemetry, Navigate, SetPosition
+from clover_msgs.srv import GetTelemetry, Navigate, SetAttitude, SetPosition
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from mavros_msgs.msg import State, PositionTarget
 from mavros_msgs.srv import SetMode, CommandBool
@@ -16,7 +16,7 @@ from std_srvs.srv import Trigger
 from tf2_ros import StaticTransformBroadcaster, TransformBroadcaster
 
 from check_graph import spin_until, spin_for, stop_component
-from height_fixture import HeightFixture, isolated
+from height_fixture import HeightFixture, echo_cm, isolated
 
 
 def exercise(node, stock):
@@ -67,6 +67,7 @@ def exercise(node, stock):
     telemetry = node.create_client(GetTelemetry, "/height_test/get_telemetry")
     ready = node.create_client(Trigger, "/simple_offboard/height_ready")
     release = node.create_client(Trigger, "/simple_offboard/release")
+    attitude = node.create_client(SetAttitude, "/height_test/set_attitude")
     for service in (position, navigate, telemetry) if stock else (position, navigate, telemetry, ready):
         assert service.wait_for_service(timeout_sec=5.0), service.srv_name
 
@@ -140,6 +141,11 @@ def exercise(node, stock):
     spin_for(node, 2.2)
     assert not takeoff().success and not arms and not modes
     fixture.echo = True
+    assert echo_cm(0.05) == 4 and echo_cm(0.08) == 7 and echo_cm(0.085) == 8
+    fixture.range = 0.05
+    spin_for(node, 2.2)
+    assert not takeoff().success and not arms and not modes
+    fixture.range = 0.085
     start()
     assert modes == ["OFFBOARD"] and arms == [True]
     fixture.echo = False
@@ -164,6 +170,7 @@ def exercise(node, stock):
     ground()
     fixture.z = 0.08
     spin_until(node, lambda: call(ready, Trigger.Request()).success, "No fresh window")
+    previous = call(ready, Trigger.Request()).message
     static = StaticTransformBroadcaster(node)
     pending = position.call_async(SetPosition.Request(z=1.0, frame_id="late_map", auto_arm=True))
     spin_for(node, 0.1)
@@ -180,6 +187,8 @@ def exercise(node, stock):
     assert len(raw) == count and len(modes) == len(arms) == 2
 
     # The Show arm path must not issue its final Z before an armed heartbeat.
+    spin_until(node, lambda: call(ready, Trigger.Request()).success, "No ground window after release")
+    assert call(ready, Trigger.Request()).message != previous
     delayed_arm = True
     change = position.call_async(SetPosition.Request(z=1.0, frame_id="map", auto_arm=True))
     spin_until(node, lambda: len(arms) == 3, "Show arm did not reach mock")
@@ -221,6 +230,13 @@ def exercise(node, stock):
     timer.cancel()
     stopped()
     assert not hold().success
+    # Show's existing emergency path uses direct attitude without auto_arm.
+    # Its availability must not restore motion in a lost coordinate system.
+    assert not call(attitude, SetAttitude.Request(frame_id="map", auto_arm=True)).success
+    assert call(attitude, SetAttitude.Request(frame_id="map", auto_arm=False)).success
+    assert not hold().success
+    assert call(release, Trigger.Request()).success
+    assert not takeoff().success
     print("Release, Show prestream, heartbeat latch and dynamic TF expiry passed", flush=True)
 
 

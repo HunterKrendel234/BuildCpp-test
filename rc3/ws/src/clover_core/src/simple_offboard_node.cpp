@@ -312,7 +312,9 @@ public:
           }
           check_height_locked();
           response->success = true;
-          response->message = "Range, FCU echo and local height consistent";
+          // A scheduled Show compares this opaque token with the one it
+          // observed at Start, even if the source has since recovered.
+          response->message = height_session_ + std::to_string(height_.start_revision());
         } catch (const std::exception & error) {
           response->success = false;
           response->message = error.what();
@@ -475,9 +477,16 @@ private:
     return {SteadyClock::now(), now().nanoseconds()};
   }
 
+  bool current_heartbeat(const mavros_msgs::msg::State & state) const
+  {
+    const auto stamp = stamp_ns(state.header);
+    const auto current = now().nanoseconds();
+    return stamp > 0 && stamp <= current && current - stamp <= state_timeout_.nanoseconds();
+  }
+
   void check_height_locked()
   {
-    if (timed_out(state_, state_timeout_) || stamp_ns(state_.header) > now().nanoseconds()) {
+    if (!current_heartbeat(state_)) {
       height_.invalidate("stale FCU heartbeat stamp");
       throw OffboardError("state_watchdog_timeout", "Stale FCU heartbeat stamp");
     }
@@ -494,10 +503,7 @@ private:
       std::lock_guard<std::mutex> lock(telemetry_mutex_);
       command_history_.observe(
         state_, state, receipt_age(state_received_) > state_timeout_.seconds(), land_only_in_offboard_);
-      const auto stamp = stamp_ns(state.header);
-      const auto stamp_valid = stamp > 0 && stamp <= now().nanoseconds() &&
-        !timed_out(state, state_timeout_);
-      height_.state(!state.connected || !stamp_valid, !state.armed, state.mode == "OFFBOARD",
+      height_.state(!state.connected || !current_heartbeat(state), !state.armed, state.mode == "OFFBOARD",
         !state_.connected || receipt_age(state_received_) > state_timeout_.seconds());
       if (state_.armed && !state.armed) height_.invalidate("FCU disarmed");
       previous = state_;
@@ -1051,7 +1057,9 @@ private:
   Vector3Stamped resolve_velocity(Vector3Stamped velocity)
   {
     velocity.header.stamp = builtin_interfaces::msg::Time{};
-    return tf_buffer_.transform(velocity, local_frame_);
+    auto result = tf_buffer_.transform(velocity, local_frame_);
+    if (velocity.header.frame_id != local_frame_) check_transform_stamp(result.header);
+    return result;
   }
 
   float transform_yaw(
@@ -1105,8 +1113,8 @@ private:
       try {
         setpoint_velocity_local_ = resolve_velocity(setpoint_velocity_);
       } catch (const tf2::TransformException & error) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
-          "can't transform velocity: %s", error.what());
+        height_.invalidate("velocity transform lost");
+        throw OffboardError("velocity_transform_lost", error.what());
       }
       if (setpoint_velocity_local_.header.frame_id.empty()) {
         return;
@@ -1117,17 +1125,13 @@ private:
       try {
         yaw_local_ = transform_yaw(
           setpoint_yaw_, yaw_frame_id_, local_frame_, builtin_interfaces::msg::Time{});
-        yaw_local_valid_ = true;
       } catch (const tf2::TransformException & error) {
-        if (position_control) {
+        if (position_control || setpoint_type_ == VELOCITY) {
           height_.invalidate("yaw transform lost");
           throw OffboardError("yaw_transform_lost", error.what());
         }
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
           "can't transform yaw setpoint: %s", error.what());
-        if (!yaw_local_valid_ && (position_control || setpoint_type_ == VELOCITY)) {
-          return;
-        }
       }
     }
 
@@ -1155,7 +1159,6 @@ private:
       if (yaw_type_ == TOWARDS) {
         yaw_local_ = std::atan2(position_msg_.pose.position.y - start.y,
           position_msg_.pose.position.x - start.x);
-        yaw_local_valid_ = true;
       }
       tf2::Quaternion q;
       q.setRPY(0.0, 0.0, yaw_local_);
@@ -1399,13 +1402,16 @@ private:
         throw std::runtime_error("Busy");
       }
       uint64_t revision, height_revision;
+      // Show's existing emergency controller calls set_attitude without
+      // auto_arm. It cannot consume a position or restart navigation.
+      const bool direct_attitude = request_type == ATTITUDE && !auto_arm;
       {
         std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
         check_state_locked();
         if (auto_arm && state_.armed && state_.mode != "OFFBOARD") {
           throw std::runtime_error("Pilot owns the armed vehicle");
         }
-        if (height_.faulted() || auto_arm || is_position_control(request_type)) {
+        if (!direct_attitude && (height_.faulted() || auto_arm || is_position_control(request_type))) {
           check_height_locked();
         }
         height_revision = height_.revision();
@@ -1611,7 +1617,9 @@ private:
         check_manual_control_locked();
       }
       const bool guarded = position_control || auto_arm || height_.active();
-      if (guarded || height_.faulted()) {
+      if (direct_attitude) {
+        height_.end();  // Keep the navigation fault latched.
+      } else if (guarded || height_.faulted()) {
         check_height_locked();
         if (height_.revision() != height_revision) {
           throw std::runtime_error("Height changed while preparing the setpoint");
@@ -1631,11 +1639,9 @@ private:
       if (to_auto_arm) {
         nav_start_ = local;
         setpoint_stream_started_.reset();
-        yaw_local_valid_ = false;
       }
       if (next_local_yaw) {
         yaw_local_ = *next_local_yaw;
-        yaw_local_valid_ = true;
       }
       if (request_type == NAVIGATE_GLOBAL) {
         setpoint_lat_ = latitude;
@@ -1822,7 +1828,7 @@ private:
         setpoint_stream_started_ && !wait_armed_ && !land_request_pending_ &&
         !command_history_.transition_interrupted && state_.connected && state_.armed &&
         state_.mode == "OFFBOARD" && receipt_age(state_received_) <= state_timeout_.seconds() &&
-        !timed_out(state_, state_timeout_) && stamp_ns(state_.header) <= now().nanoseconds())
+        current_heartbeat(state_))
       {
         try {
           check_manual_control_locked();
@@ -1850,7 +1856,6 @@ private:
     setpoint_pose_local_.header.frame_id.clear();
     setpoint_velocity_local_.header.frame_id.clear();
     yaw_frame_id_.clear();
-    yaw_local_valid_ = false;
     deactivate_target();
     publish_state();
   }
@@ -1903,6 +1908,7 @@ private:
       std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
       ++command_history_.revision;
       command_history_.transition_interrupted = true;
+      height_.cancel();
     }
     reset_setpoint_state("release_service", "release_requested");
     response.success = true;
@@ -1928,6 +1934,8 @@ private:
   mavros_msgs::msg::State state_;
   CommandHistory command_history_;
   HeightGuard height_;
+  const std::string height_session_{
+    "height/" + std::to_string(SteadyClock::now().time_since_epoch().count()) + "/"};
   std::optional<SteadyClock::time_point> state_received_, local_position_received_;
   mavros_msgs::msg::StatusText status_text_;
   mavros_msgs::msg::ManualControl manual_control_;
@@ -1949,7 +1957,6 @@ private:
   float setpoint_thrust_{0.0F}, nav_speed_{0.0F};
   double setpoint_lat_{NAN}, setpoint_lon_{NAN};
   float yaw_local_{0.0F};
-  bool yaw_local_valid_{false};
   std::optional<SteadyClock::time_point> setpoint_stream_started_;
   bool wait_armed_{false};
   bool land_request_pending_{false};

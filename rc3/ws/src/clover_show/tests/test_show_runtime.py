@@ -118,7 +118,7 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(self.client_module.CloverShowNode, "_git_version", return_value="test"):
             self.node = self.client_module.CloverShowNode(str(self.path))
         ready = self.node.control.clients["height_ready"]
-        ready.call_async.return_value.result.return_value = SimpleNamespace(success=True, message="")
+        ready.call_async.return_value.result.return_value = SimpleNamespace(success=True, message="session-1")
         self.watchdog = self.failsafe_module.FailsafeNode(config=self.node.config)
 
     @staticmethod
@@ -282,40 +282,150 @@ class RuntimeTests(unittest.TestCase):
         control.trigger.assert_called_once_with("land")
         control.set_armed.assert_not_called()
 
-    def test_selfcheck_and_start_reject_unconfirmed_height_without_queueing(self):
+    def test_selfcheck_and_start_reject_unconfirmed_height_without_dispatch(self):
         self.connect_fcu()
         self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
         control = self.node.control
         pose = SimpleNamespace(connected=True, x=0, y=0, z=0, vx=0, vy=0, vz=0,
                                pitch=0, roll=0, yaw=0, pitch_rate=0, roll_rate=0, yaw_rate=0)
         control.get_telemetry = Mock(return_value=pose)
-        self.node.runner = Mock()
-        for reply, reason in ((None, "unavailable"), (SimpleNamespace(success=False, message="reset"), "reset")):
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        runner._execute = Mock()
+        for reply, reason in ((None, "unavailable"), (SimpleNamespace(success=False, message="reset"), "reset"),
+                              (SimpleNamespace(success=True, message=""), "session unavailable")):
             with self.subTest(reply=reply), patch.object(control, "call", return_value=reply) as call:
                 check = self.request("selfcheck", "0042")
                 for action, args in (("start", {"time": time.time()}), ("takeoff", {}), ("takeoff_z", {"z": "1"})):
-                    self.node.network._action(action, args)
+                    with self.assertLogs("clover_show.client", level="ERROR"):
+                        self.node.network._action(action, args)
+                        runner._thread.join(2)
+                    self.assertFalse(runner._thread.is_alive())
+                    self.assertTrue(runner.cancelled)
+                    self.assertFalse(runner._frames)
+                    self.assertIn(reason, runner.last_task)
+                    runner._execute.assert_not_called()
                 self.assertIn(reason, str(check))
-                self.node.runner.start.assert_not_called()
                 self.assertEqual([c.args[0] for c in call.call_args_list], ["height_ready"] * 4)
+        with patch.object(control, "get_telemetry", return_value=None), \
+                patch.object(control, "get_params", return_value=[None] * 3):
+            self.assertEqual(self.request("telemetry", 42)["last_task"], runner.last_task)
         self.assertEqual(self.request("selfcheck", 42), "OK")
-        self.node.network._action("start", {"time": time.time()})
-        self.node.runner.start.assert_called_once()
+        self.node.network._action("takeoff", {})
+        runner._thread.join(2)
+        runner._execute.assert_called_once()
+        self.assertEqual(runner.last_task, "No task")
 
-    def test_stop_during_height_check_invalidates_prepared_takeoff(self):
+    def test_reader_can_dispatch_stop_while_height_check_is_pending(self):
         self.connect_fcu()
         runner = self.node.runner
         self.addCleanup(runner.stop, wait=True)
+        checking, release, stopped = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        runner._execute = Mock()
 
         def delayed_confirmation():
-            runner.stop()
-            return SimpleNamespace(success=True)
+            checking.set()
+            release.wait(3)
+            return SimpleNamespace(success=True, message="session-1")
+
+        def reader():
+            decoder = StreamDecoder()
+            for command in ("takeoff", "stop"):
+                if command == "stop":
+                    checking.wait(2)
+                packet = create_action_message(command)
+                self.node.network._process_message(*decoder.feed(packet)[0])
+            stopped.set()
 
         with patch.object(self.node.control, "height_ready", side_effect=delayed_confirmation):
-            self.node.network._action("takeoff", {})
+            thread = threading.Thread(target=reader)
+            thread.start()
+            try:
+                self.assertTrue(checking.wait(1))
+                self.assertTrue(stopped.wait(1), "Stop was blocked by the height RPC on the reader")
+                self.assertTrue(runner.cancelled)
+            finally:
+                release.set()
+                thread.join(2)
+                runner.stop(wait=True)
         self.assertTrue(runner.cancelled)
-        self.assertIsNone(runner._thread)
+        self.assertFalse(runner._frames)
+        runner._execute.assert_not_called()
         self.node.control.clients["navigate"].call_async.assert_not_called()
+
+    def test_scheduled_start_rejects_recovered_height_in_different_session(self):
+        self.connect_fcu()
+        self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
+        self.node.config.set("LED", "use", False)
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        control = self.node.control
+        control.get_telemetry = Mock(return_value=SimpleNamespace(connected=True, x=0, y=0, z=0))
+        control.height_ready = Mock(side_effect=[
+            SimpleNamespace(success=True, message="before"),
+            SimpleNamespace(success=True, message="recovered")])
+        with self.assertLogs("clover_show.client", level="ERROR"):
+            self.node.network._action("start", {"time": time.time() + 0.1})
+            runner._thread.join(2)
+        self.assertTrue(runner.cancelled)
+        self.assertIn("Height reference changed", runner.last_task)
+        self.assertEqual(control.height_ready.call_count, 2)
+        for key in ("navigate", "set_position", "arming", "land"):
+            control.clients[key].call_async.assert_not_called()
+
+    def test_stop_during_final_height_check_prevents_submission(self):
+        self.connect_fcu()
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        control = self.node.control
+        control.get_telemetry = Mock(return_value=SimpleNamespace(connected=True, x=0, y=0, z=0))
+
+        def check():
+            if control.height_ready.call_count == 2:
+                self.node.network._action("stop", {})
+            return SimpleNamespace(success=True, message="session-1")
+
+        control.height_ready = Mock(side_effect=check)
+        self.node.network._action("takeoff_z", {"z": "1.5"})
+        runner._thread.join(2)
+        self.assertTrue(runner.cancelled)
+        self.assertEqual(control.height_ready.call_count, 2)
+        self.assertEqual(runner.last_task, "No task")
+        control.clients["navigate"].call_async.assert_not_called()
+
+    def test_same_height_session_checks_only_first_motion(self):
+        self.connect_fcu(armed=True)
+        self.node.config.set("LED", "use", False)
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        clients = self.node.control.clients
+        clients["set_position"].call_async.return_value.result.return_value = SimpleNamespace(success=True)
+        frames = [Frame(i, 1, 2, 1, math.nan, 0, 0, 0, 0, act)
+                  for i, act in enumerate(("stand", "arm", "fly", "fly"))]
+        self.node.network._queue_flight(frames, time.time(), runner.stop_count)
+        runner._thread.join(2)
+        self.assertEqual(clients["height_ready"].call_async.call_count, 2)
+        self.assertEqual(clients["set_position"].call_async.call_count, 3)
+        self.assertEqual(runner.last_task, "No task")
+
+    def test_led_only_animation_needs_no_height_or_motion_request(self):
+        self.connect_fcu()
+        self.upload_animation(b"show\n0,0,0,0,0,255,0,0\n1,0,0,0,0,0,255,0\n")
+        runner = self.node.runner
+        self.addCleanup(runner.stop, wait=True)
+        control = self.node.control
+        control.get_telemetry = Mock(return_value=SimpleNamespace(connected=True, x=0, y=0, z=0))
+        control.height_ready = Mock(return_value=None)
+        control.set_led = Mock()
+        self.node.network._action("start", {"time": time.time()})
+        runner._thread.join(2)
+        self.assertFalse(runner._thread.is_alive())
+        self.assertEqual([call.args for call in control.set_led.call_args_list],
+                         [("fill", 255, 0, 0), ("fill", 0, 255, 0), ("fill", 0, 0, 0)])
+        control.height_ready.assert_not_called()
+        for key in ("navigate", "set_position", "arming", "land"):
+            control.clients[key].call_async.assert_not_called()
 
     def test_rejected_landing_aborts_following_motion(self):
         self.connect_fcu(armed=True)
@@ -413,6 +523,7 @@ class RuntimeTests(unittest.TestCase):
         self.connect_fcu()
         self.node.config.set("FLIGHT", "frame_id", "aruco_map")
         control = self.node.control = Mock()
+        control.height_ready.return_value = SimpleNamespace(success=True, message="session-1")
         body = SimpleNamespace(connected=True, vx=-0.2, vy=0.0, vz=0.0, roll=0.0, pitch=0.0, yaw=0.0,
                                roll_rate=0.0, pitch_rate=0.0, yaw_rate=0.0)
         pose = SimpleNamespace(connected=True, x=1.0, y=2.0, z=3.0, yaw=0.0, voltage=12.0)
@@ -551,6 +662,7 @@ class RuntimeTests(unittest.TestCase):
         runner = self.node.runner
         self.addCleanup(runner.stop, wait=True)
         self.node.control = Mock()
+        self.node.control.height_ready.return_value = SimpleNamespace(success=True, message="session-1")
         self.node.control.get_telemetry.return_value = SimpleNamespace(connected=True, x=0, y=0, z=0)
         self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
         start = {"time": str(time.time() + 60)}
@@ -800,6 +912,7 @@ class RuntimeTests(unittest.TestCase):
         runner = self.node.runner
         self.addCleanup(runner.stop, wait=True)
         self.node.control = Mock()
+        self.node.control.height_ready.return_value = SimpleNamespace(success=True, message="session-1")
         self.upload_animation(b"show\n0,0,0,0,0,0,0,0\n1,0,0,1,0,0,0,0\n")
         pose = SimpleNamespace(connected=True, x=0, y=0, z=0)
         start = {"time": str(time.time() + 60)}

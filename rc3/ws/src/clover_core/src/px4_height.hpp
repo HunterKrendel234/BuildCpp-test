@@ -93,7 +93,8 @@ std::optional<Px4Odometry> decode_px4_odometry(
     return std::nullopt;
   }
   const double variance = field<float>(msg, 60 + 11 * sizeof(float));
-  if (!std::isfinite(variance) || variance <= 0) {
+  // MAVLink marks the entire pose covariance unknown with NaN at index 0.
+  if (!std::isfinite(field<float>(msg, 60)) || !std::isfinite(variance) || variance <= 0) {
     return std::nullopt;
   }
   return Px4Odometry{stamp, -down, -vd, field<uint8_t>(msg, 230), variance};
