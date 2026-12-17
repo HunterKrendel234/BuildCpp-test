@@ -3,7 +3,7 @@ set -eo pipefail
 test "$(uname -m)" = aarch64
 test "$(dpkg --print-architecture)" = arm64
 test "$(ls /sys/class/net)" = lo
-test ! -e install
+test -z "$(ls -A install)"
 export PYTHONDONTWRITEBYTECODE=1 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2
 source /opt/ros/jazzy/setup.bash

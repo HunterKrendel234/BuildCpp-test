@@ -50,6 +50,7 @@ class HeightFixture:
             struct.pack_into("<Q", data, 0, us)
             struct.pack_into("<ff", data, 16, -self.z, 1.0)
             struct.pack_into("<f", data, 44, -self.vz)
+            struct.pack_into("<f", data, 104, 0.0025)
             struct.pack_into("<BBBB", data, 228, 1, 12, self.counter, 8)
             wire(331, data)
         if self.pose is not None:

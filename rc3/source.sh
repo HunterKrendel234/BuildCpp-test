@@ -42,3 +42,7 @@ sed -n '/^add_executable(simple_offboard /,/^install(TARGETS simple_offboard /p'
 cat stock.cmake >> "$cmake"
 cp --parents ws/src/*/package.xml "$RUNNER_TEMP/deps"
 cp tools/rmw-cyclonedds-backport/install-deb.sh "$RUNNER_TEMP/deps/"
+
+# With all container capabilities dropped, allow only the disposable build outputs.
+mkdir ws/{log,build,install}
+chmod a+w ws/{log,build,install}
