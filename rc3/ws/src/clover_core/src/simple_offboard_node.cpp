@@ -119,6 +119,8 @@ public:
     terrain_frame_ = declare_parameter<std::string>("terrain_frame", "terrain");
     terrain_frame_mode_ = declare_parameter<std::string>("terrain_frame_mode", "altitude");
     range_topic_ = declare_parameter<std::string>("range_topic", "/rangefinder/range");
+    near_takeoff_ = declare_parameter<bool>("near_takeoff", false);
+    height_.near_takeoff(near_takeoff_);
     default_speed_ = declare_parameter<float>("default_speed", 0.5F);
     auto_release_ = declare_parameter<bool>("auto_release", true);
     land_only_in_offboard_ = declare_parameter<bool>("land_only_in_offboard", true);
@@ -230,21 +232,22 @@ public:
 
     // Independent of the terrain TF path, which can wait for future transforms.
     height_range_sub_ = create_subscription<sensor_msgs::msg::Range>(
-      range_topic_, rclcpp::SensorDataQoS(),
+      near_takeoff_ ? range_topic_ + "/ekf" : range_topic_, rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::Range::ConstSharedPtr msg) {
         std::lock_guard<std::mutex> lock(telemetry_mutex_);
         if (msg->header.frame_id != "rangefinder" ||
           msg->radiation_type != sensor_msgs::msg::Range::INFRARED ||
           !std::isfinite(msg->min_range) || !std::isfinite(msg->max_range) ||
           msg->min_range < 0 || msg->max_range <= msg->min_range ||
-          msg->range < msg->min_range || msg->range > msg->max_range)
+          (near_takeoff_ ? (msg->min_range != .05F || msg->max_range != 4.F) :
+          msg->range < msg->min_range) || msg->range > msg->max_range)
         {
           height_.invalidate("invalid rangefinder metadata", height_time());
           return;
         }
         height_.range(height_time(), stamp_ns(msg->header), msg->range);
       }, subscription_options);
-    near_sub_ = create_subscription<sensor_msgs::msg::Range>(
+    if (!near_takeoff_) near_sub_ = create_subscription<sensor_msgs::msg::Range>(
       range_topic_ + "/ground", rclcpp::SensorDataQoS(),
       [this](sensor_msgs::msg::Range::ConstSharedPtr) {
         std::lock_guard<std::mutex> lock(telemetry_mutex_);
@@ -292,11 +295,13 @@ public:
           if (auto sample = decode_px4_odometry(*msg)) {
             height_.odometry(height_time(), stamp_ns(msg->header), *sample,
               state_.armed && state_.connected && state_.mode == "OFFBOARD" &&
-              current_heartbeat(state_) && ev_profile_->confirmed());
+              current_heartbeat(state_) && ev_profile_->confirmed(),
+              state_.armed && state_.connected && state_.mode == "OFFBOARD" &&
+              current_heartbeat(state_));
           } else {
             height_.invalidate("invalid PX4 ODOMETRY", height_time());
           }
-        } else if (auto sample = decode_px4_range(*msg)) {
+        } else if (auto sample = decode_px4_range(*msg, 1, 1, near_takeoff_)) {
           height_.echo(height_time(), stamp_ns(msg->header), *sample);
         } else {
           height_.invalidate("invalid PX4 DISTANCE_SENSOR", height_time());
@@ -523,7 +528,8 @@ private:
 
   void check_height_locked()
   {
-    if ((height_.verifying() || alignment_seen_ != height_.alignments()) &&
+    if (((height_.verifying() && !height_.verifying_floor()) ||
+      alignment_seen_ != height_.alignments()) &&
       !ev_profile_->confirmed())
     {
       height_.invalidate("lost verified EKF2 profile");
@@ -831,6 +837,9 @@ private:
         pose->transform.translation.z = p.position.z;
         pose->transform.rotation = p.orientation;
         tf2::fromMsg(target_tf_.transform, local_from_target);
+        if (height_.floor_active()) {
+          local_from_target.getOrigin().setZ(p.position.z + height_.floor_error());
+        }
         break;
       }
       const auto target_from_local = local_from_target.inverse();
@@ -1445,6 +1454,17 @@ private:
         target.yaw = yaw_local_;
       }
       target.position = position_msg_.pose.position;
+      if (height_.floor_active()) {
+        // MAVROS sends LOCAL_NED. Control XY in position and only VZ in Z.
+        // A reset before the ODOMETRY callback cannot revive an absolute Z.
+        target.type_mask &= ~PositionTarget::IGNORE_VZ;
+        target.type_mask |= PositionTarget::IGNORE_PZ;
+        target.position.z = 0.;
+        target.velocity.z = wait_armed_ ? 0. : height_.floor_velocity(
+          setpoint_type_ == POSITION ? default_speed_ : nav_speed_);
+        setpoint_pose_local_.pose.position.z =
+          local_position_.pose.position.z + height_.floor_error();
+      }
       position_raw_pub_->publish(target);
       brake_sent_ = false;
       if (!setpoint_tf_.child_frame_id.empty() &&
@@ -1924,7 +1944,24 @@ private:
           height_.invalidate("unverified ArUco map");
           throw;
         }
-        height_.begin();
+        if (height_.proximity() || height_.floor_active()) {
+          if (!position_control || (!height_.floor_active() &&
+            (!to_auto_arm || state_.armed || height_.active())))
+          {
+            throw std::runtime_error("Near-floor start requires a disarmed position command");
+          }
+          const bool starting = !height_.floor_active();
+          if (starting) height_.begin_floor();
+          if (!height_.floor_active()) throw std::runtime_error("Unconfirmed floor reference");
+          if (std::isfinite(z)) {
+            // body is a relative command. Map coordinates refer to the
+            // local origin at ground admission, including partial updates.
+            height_.floor_target(frame_id == body_frame_ ?
+              height_.floor_travel() + z : projection.z - height_.floor_origin());
+          }
+        } else {
+          height_.begin();
+        }
       }
       const auto publish_stamp = now();
       // Preserve the projection of each accepted component across timer ticks
@@ -2228,6 +2265,7 @@ private:
   mavros_msgs::msg::State state_;
   CommandHistory command_history_;
   HeightGuard height_;
+  bool near_takeoff_{false};
   std::optional<tf2::Transform> map_anchor_;
   std::map<std::string, tf2::Transform> registered_frames_;
   geometry_msgs::msg::Point accepted_projection_;

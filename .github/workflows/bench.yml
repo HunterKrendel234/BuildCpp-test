@@ -27,32 +27,6 @@ jobs:
           persist-credentials: false
       - name: Verify the CloverOS revision and three v0.24 examples
         run: bash rc3/source.sh
-      - name: Prepare ARM64 Jazzy with the RC4 Cyclone DDS backport
-        run: |
-          set -euo pipefail
-          docker buildx build --platform linux/arm64 --output "type=local,dest=$RUNNER_TEMP/deps/rmw" \
-            "$RUNNER_TEMP/rc3/tools/rmw-cyclonedds-backport"
-          docker build -f ci/Dockerfile -t rc3-jazzy:bench "$RUNNER_TEMP/deps"
-      - name: Build and test on loopback with no external devices
-        run: |
-          set -euo pipefail
-          docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges \
-            -v "$PWD/ci:/ci:ro" -v "$PWD/rc3:/bench:ro" -v "$RUNNER_TEMP/rc3:/src" \
-            -w /src/ws rc3-jazzy:bench bash /bench/test.sh
-  estimator:
-    if: >-
-      github.repository == 'HunterKrendel234/BuildCpp-test' &&
-      github.repository_id == '1498815931' &&
-      github.event.repository.private == false &&
-      github.event.repository.fork == false &&
-      github.event_name == 'push' && github.actor_id == '122013461' &&
-      github.ref == 'refs/heads/bench/ekf2-range-init'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
       - name: Check public PX4 source and run the offline estimator experiment
         run: |
           set -euo pipefail
@@ -65,5 +39,20 @@ jobs:
           mkdir "$src"
           tar -xzf "$archive" -C "$src" --strip-components=1
           core="$GITHUB_WORKSPACE/rc3/ws/src/clover_core/src"
-          echo "44d09a39f3e2ef85d96989c64e7f0dd828869d30906e2e94c6144bc9a279160d  $core/height_guard.hpp" | sha256sum --strict -c -
+          for f in height_guard.hpp px4_height.hpp ev_transition.hpp floor_control.hpp; do
+            cmp "$core/$f" "$RUNNER_TEMP/rc3/ws/src/clover_core/src/$f"
+          done
           bash rc3/altitude/build.sh "$src" "$core" "$RUNNER_TEMP/build-ekf"
+      - name: Prepare ARM64 Jazzy with the RC4 Cyclone DDS backport
+        run: |
+          set -euo pipefail
+          docker buildx build --platform linux/arm64 --output "type=local,dest=$RUNNER_TEMP/deps/rmw" \
+            "$RUNNER_TEMP/rc3/tools/rmw-cyclonedds-backport"
+          docker build -f ci/Dockerfile -t rc3-jazzy:bench "$RUNNER_TEMP/deps"
+      - name: Build and test on loopback with no external devices
+        run: |
+          set -euo pipefail
+          docker run --rm --init --network none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$PWD/ci:/ci:ro" -v "$PWD/rc3:/bench:ro" -v "$RUNNER_TEMP/rc3:/src" \
+            -v "$RUNNER_TEMP/build-ekf:/bench-bin:ro" \
+            -w /src/ws rc3-jazzy:bench bash /bench/test.sh

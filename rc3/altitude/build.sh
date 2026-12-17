@@ -62,5 +62,17 @@ for file in "${sources[@]}"; do
 done
 finish_batch
 g++ "${flags[@]}" -I"$core" "$here/main.cpp" "${objects[@]}" -Wl,--gc-sections -o "$out/model"
+g++ "${flags[@]}" -I"$core" -I"$here/host" "$here/plant.cpp" "${objects[@]}" -Wl,--gc-sections -o "$out/plant"
 cd -- "$out"
 "$out/model" | tee "$out/model.csv"
+
+failure=0
+./plant --baseline || failure=$?
+test "$failure" = 42
+./plant --baseline 3000 120
+for start in 3000 14000; do
+    for scenario in rise pause drop freeze; do
+        echo "Running plant $scenario at $start ms"
+        ./plant "--$scenario" "$start" > "$scenario-$start.csv"
+    done
+done

@@ -17,7 +17,7 @@ class RangeChannelTests(unittest.TestCase):
         self.api = Mock()
         self.configure()
 
-    def configure(self, diagnostics=False):
+    def configure(self, diagnostics=False, *, near_takeoff=False):
         self.publishers = {}
         self.count = 0
 
@@ -29,6 +29,9 @@ class RangeChannelTests(unittest.TestCase):
             if name == "publish_diagnostics":
                 self.assertIs(default, False)
                 return SimpleNamespace(value=diagnostics)
+            if name == "near_takeoff":
+                self.assertIs(default, False)
+                return SimpleNamespace(value=near_takeoff)
             return SimpleNamespace(value=False if name == "hardware_enabled" else default)
 
         # Exercise the actual defaults and minimum-distance policy. Only the ROS
@@ -47,8 +50,11 @@ class RangeChannelTests(unittest.TestCase):
         self.ground = self.publishers["/rangefinder/range/ground"].publish
         if diagnostics:
             self.trace = self.publishers["/rangefinder/range/diagnostics"].publish
+        if near_takeoff:
+            self.assertIn("/rangefinder/range/ekf", self.publishers)
+            self.ekf = self.publishers["/rangefinder/range/ekf"].publish
 
-    def read(self, mm, status=0, *, count=None, edge=True):
+    def read(self, mm, status=0, *, count=None, edge=True, signal=65536):
         if mm is not None:
             if edge:
                 self.api.read.return_value = None
@@ -58,7 +64,7 @@ class RangeChannelTests(unittest.TestCase):
             self.count = count
         self.api.read.return_value = (
             None if mm is None else driver._RangingMeasurement(
-                stream_count=count, distance_mm=mm, range_status=status, signal_mcps=65536)
+                stream_count=count, distance_mm=mm, range_status=status, signal_mcps=signal)
         )
         sample = self.node._read_measurement(self.api)
         if sample is not None:
@@ -73,6 +79,114 @@ class RangeChannelTests(unittest.TestCase):
 
     def reports(self):
         return [json.loads(c.args[0].data) for c in self.trace.call_args_list]
+
+    def test_explicit_near_takeoff_reports_unmodified_below_minimum_range(self):
+        self.configure(near_takeoff=True)
+        self.read(10, count=1)
+        self.publish()
+        self.flight.assert_not_called()
+        for pub, lower, upper in ((self.ground, 0., .05), (self.ekf, .05, 4.)):
+            pub.assert_called_once()
+            message = pub.call_args.args[0]
+            self.assertAlmostEqual(message.range, .01)
+            self.assertAlmostEqual(message.min_range, lower)
+            self.assertAlmostEqual(message.max_range, upper)
+            self.assertEqual(message.header.stamp, self.ground.call_args.args[0].header.stamp)
+            self.assertEqual(message.header.frame_id, "rangefinder")
+            self.assertEqual(message.radiation_type, driver.Range.INFRARED)
+        self.assertLess(self.ekf.call_args.args[0].range, self.ekf.call_args.args[0].min_range)
+
+    def test_experimental_transport_separates_status_and_channel_at_five_cm(self):
+        self.configure(near_takeoff=True)
+        for mm, status, expected in (
+            (0, 0, ()), (-1, 0, ()), (1, 0, ("ground", "ekf")),
+            (49, 0, ("ground", "ekf")), (49, 3, ("ground",)),
+            (10, 2, ()), (10, 6, ()), (10, 7, ()), (10, 11, ()),
+            (50, 0, ("flight", "ekf")), (50, 3, ()), (120, 6, ("flight", "ekf")),
+            (120, 7, ()), (120, 11, ("flight", "ekf")),
+            (4000, 0, ("flight", "ekf")), (4001, 0, ()),
+        ):
+            with self.subTest(mm=mm, status=status):
+                self.read(mm, status, count=1)
+                self.publish()
+                for name in ("flight", "ground", "ekf"):
+                    pub = getattr(self, name)
+                    self.assertEqual(pub.call_count, int(name in expected), name)
+                    if pub.called:
+                        message = pub.call_args.args[0]
+                        self.assertAlmostEqual(message.range, mm / 1000)
+                        self.assertAlmostEqual(message.min_range, .05 if name == "ekf" else 0.)
+                        self.assertAlmostEqual(message.max_range, .05 if name == "ground" else 4.)
+                    pub.reset_mock()
+
+    def test_near_takeoff_uses_confirmed_st_sample_even_without_trace(self):
+        for diagnostic in (False, True):
+            self.configure(diagnostic, near_takeoff=True)
+            for i, (status, signal, edge) in enumerate((
+                (0, 65536, False), (0, 65536, True), (0, 65536, True),
+                (3, 65536, True), (0, 65536, False), (0, 0, True),
+                (0, int(.4 * 65536) - 1, True), (0, int(.4 * 65536), True),
+            )):
+                self.clock.monotonic.return_value = 10. + i
+                self.read(10, status, count=1, edge=edge, signal=signal)
+                self.publish()
+            self.assertEqual([c.args[0].header.stamp.sec for c in self.ekf.call_args_list], [11, 12, 17])
+            self.assertEqual(self.ground.call_count, 6)
+            self.flight.assert_not_called()
+
+    def test_near_takeoff_never_replays_superseded_delayed_or_failed_sample(self):
+        self.configure(near_takeoff=True)
+        self.read(10)
+        self.read(10, 3)
+        self.publish()
+        self.read(None)
+        self.clock.monotonic.return_value += .115
+        self.read(10, edge=False)
+        self.publish()
+        self.read(10)
+        self.clock.monotonic.return_value += .115
+        self.publish()
+        wrapper = self.node._sensor
+        wrapper.get_distance.return_value = 10
+        wrapper.get_status.return_value = 0
+        wrapper.get_range_status.return_value = 0
+        self.node._queue_sample(self.clock.monotonic(), *self.node._read_measurement(None))
+        self.publish()
+        wrapper.get_distance.return_value = 120
+        self.node._queue_sample(self.clock.monotonic(), *self.node._read_measurement(None))
+        self.publish()
+        self.read(120, signal=1)
+        self.publish()
+        self.assertEqual(self.flight.call_count, 2)
+        self.assertEqual(self.ground.call_count, 2)
+        self.ekf.assert_not_called()
+        self.api.read.side_effect = OSError("no result")
+        with self.assertRaises(OSError):
+            self.node._read_measurement(self.api)
+        self.node._close_sensor()
+        self.node._sensor = Mock()
+        self.api.read.side_effect = None
+        self.read(10, edge=False)
+        self.publish()
+        self.ekf.assert_not_called()
+        self.read(10)
+        self.publish()
+        self.ekf.assert_called_once()
+
+    def test_expired_after_standard_publish_cannot_enter_ekf(self):
+        self.configure(near_takeoff=True)
+
+        def delayed(_):
+            self.clock.monotonic.return_value += .115
+
+        self.ground.side_effect = delayed
+        self.read(10)
+        self.publish()
+        self.ekf.assert_not_called()
+        self.flight.side_effect = delayed
+        self.read(120)
+        self.publish()
+        self.ekf.assert_not_called()
 
     def test_trace_is_opt_in_and_uses_the_same_native_result(self):
         self.assertEqual(set(self.publishers), {"/rangefinder/range", "/rangefinder/range/ground"})

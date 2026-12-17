@@ -7,6 +7,7 @@ import ctypes as ct
 import json
 import math
 import time
+from copy import copy
 from threading import Event, Lock, Thread
 from typing import Any
 
@@ -132,6 +133,10 @@ class VL53L1XNode(Node):
         self._worker: Thread | None = None
         self._publisher = self.create_publisher(Range, topic, qos_profile_sensor_data)
         self._ground_publisher = self.create_publisher(Range, topic.rstrip("/") + "/ground", qos_profile_sensor_data)
+        self._ekf_publisher = None
+        if self.declare_parameter("near_takeoff", False).value:
+            self._ekf_publisher = self.create_publisher(
+                Range, topic.rstrip("/") + "/ekf", qos_profile_sensor_data)
         self._sample_ready = self.create_guard_condition(self._publish_sample)
         self._diagnostics = None
         if self.declare_parameter("publish_diagnostics", False).value:
@@ -288,7 +293,16 @@ class VL53L1XNode(Node):
                 self._sequence += 1
                 detail = (self._sequence, raw, range_status)
             if flight_valid or on_ground:
-                self._pending_sample = (sampled_at, distance, stamp, on_ground, detail)
+                # The optional EKF input also carries raw, out-of-range observations.
+                # Require a fresh ST cycle above the configured signal threshold.
+                # A clipped observation (status 3) remains local to /ground.
+                send_ekf = (
+                    self._ekf_publisher is not None and isinstance(raw, _RangingMeasurement)
+                    and raw.signal_mcps > 0 and raw.signal_mcps >= int(self._min_signal * 65536)
+                    and range_status in self._pass_statuses
+                    and (range_status == 0 if on_ground else range_status in (0, 6, 11))
+                )
+                self._pending_sample = (sampled_at, distance, stamp, on_ground, detail, send_ekf)
                 ready = self._sample_ready
             else:
                 self._rejected = (sampled_at, stamp, detail)
@@ -304,7 +318,7 @@ class VL53L1XNode(Node):
             sample, self._pending_sample = self._pending_sample, None
         if sample is None or not rclpy.ok():
             return
-        sampled_at, distance, stamp, on_ground, detail = sample
+        sampled_at, distance, stamp, on_ground, detail, send_ekf = sample
         max_age = self._measurement_period_ms / 1000.0 + 0.01  # One polling interval.
         if time.monotonic() - sampled_at > max_age:
             return
@@ -318,6 +332,14 @@ class VL53L1XNode(Node):
         message.range = distance
         try:
             (self._ground_publisher if on_ground else self._publisher).publish(message)
+            if send_ekf and self._ekf_publisher is not None:
+                # Keep the original value and timestamp, even below the declared
+                # minimum. Neither the primary nor /ground changes its limits.
+                observation = copy(message)
+                observation.min_range = self._min_valid_range
+                observation.max_range = self._max_range
+                if time.monotonic() - sampled_at <= max_age:
+                    self._ekf_publisher.publish(observation)
         except rclpy_implementation.RCLError:
             if rclpy.ok():
                 raise

@@ -22,6 +22,9 @@ stage() {
     failed=1
   fi
 }
+for pair in 78:baseline 75:hold 76:example 77:show; do
+  ROS_DOMAIN_ID="${pair%:*}" stage timeout 75s python3 -uB /bench/check_takeoff_ros.py "${pair#*:}"
+done
 stage colcon test --return-code-on-test-failure --executor sequential
 stage colcon test-result --verbose
 for package in clover_bringup clover_peripherals clover_compat clover_show clover_web; do
