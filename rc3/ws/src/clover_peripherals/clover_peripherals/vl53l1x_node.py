@@ -127,6 +127,8 @@ class VL53L1XNode(Node):
         self._stop = Event()
         self._sample_lock = Lock()
         self._pending_sample = None
+        self._not_ready_polls = 0
+        self._last_low: float | None = None
         self._worker: Thread | None = None
         self._publisher = self.create_publisher(Range, topic, qos_profile_sensor_data)
         self._ground_publisher = self.create_publisher(Range, topic.rstrip("/") + "/ground", qos_profile_sensor_data)
@@ -136,7 +138,6 @@ class VL53L1XNode(Node):
             self._diagnostics = self.create_publisher(
                 String, topic.rstrip("/") + "/diagnostics", qos_profile_sensor_data)
             self._sequence = 0
-            self._last_stream = None
             # A rejected reading must never evict a pending Range.
             self._rejected = None
             self._rejected_ready = self.create_guard_condition(self._publish_rejected)
@@ -204,9 +205,19 @@ class VL53L1XNode(Node):
     def _read_measurement(self, api: _STApi | None) -> tuple[float, int, _RangingMeasurement | int] | None:
         sensor = self._sensor
         if api is not None:
+            polled_at = time.monotonic()
             sample = api.read(sensor._dev)
             if sample is None:
+                self._last_low = polled_at
+                self._not_ready_polls += 1
                 return None
+            # Timed autonomous ranging can report the same StreamCount on
+            # every measurement. Record the observed low-to-high ready edge
+            # instead. Consume it even for failed status or slow results.
+            sample.not_ready_polls = self._not_ready_polls
+            sample.last_low = self._last_low
+            self._last_low = None
+            self._not_ready_polls = 0
             return sample.distance_mm / 1000.0, sample.range_status, sample
         distance = sensor.get_distance()
         if hasattr(sensor, "get_status") and sensor.get_status() != 0:
@@ -235,6 +246,7 @@ class VL53L1XNode(Node):
                     self._stop.wait(1.0)
                     continue
                 if sample is not None:
+                    # A stuck-high line must not cause periodic automatic reopening.
                     last_ready = sampled_at
                     # A blocked I²C read can return an old result. Do not give it a
                     # fresh ROS stamp on either the flight or the ground channel.
@@ -253,6 +265,17 @@ class VL53L1XNode(Node):
         on_ground = range_status in {0, 3} and 0.0 < distance < min(self._min_valid_range, 0.05)
         flight_valid = (range_status != 7 and range_status in self._pass_statuses and
                         self._min_valid_range <= distance <= self._max_range)
+        # Keep acknowledging hardware interrupts so polling can recover.
+        # If the ready pin was continuously asserted (or its low state was
+        # missed), we cannot prove this is a new sample. Never re-stamp it.
+        last_low = getattr(raw, "last_low", None)
+        if isinstance(raw, _RangingMeasurement):
+            # Bound total age from the last poll known to precede completion.
+            # This also covers a stalled worker between two short I2C calls.
+            if last_low is None or not 0 <= sampled_at - last_low <= self._measurement_period_ms / 1000.0 + 0.01:
+                on_ground = flight_valid = False
+            else:
+                sampled_at = last_low
         trace = raw is not None and self._diagnostics is not None
         if not (flight_valid or on_ground or trace):
             return
@@ -263,8 +286,7 @@ class VL53L1XNode(Node):
             detail = None
             if trace:
                 self._sequence += 1
-                detail = (self._sequence, self._last_stream, raw, range_status)
-                self._last_stream = raw.stream_count if isinstance(raw, _RangingMeasurement) else None
+                detail = (self._sequence, raw, range_status)
             if flight_valid or on_ground:
                 self._pending_sample = (sampled_at, distance, stamp, on_ground, detail)
                 ready = self._sample_ready
@@ -313,23 +335,19 @@ class VL53L1XNode(Node):
 
     def _report(self, stamp: Any, detail: tuple, channel: str) -> None:
         # Executor only, after any Range publication. Never poll the device here.
-        sequence, previous, raw, status = detail
+        sequence, raw, status = detail
         native = isinstance(raw, _RangingMeasurement)
-        count = raw.stream_count if native else None
-        state = "unknown"
-        if native:
-            if previous is None:
-                state = "first"
-            elif count == previous:
-                state = "repeated"
-            else:
-                # ST VL53L1_update_ll_driver_rd_state wraps 0xff to 0x80.
-                state = "next" if count == (128 if previous == 255 else previous + 1) else "gap"
+        polls = getattr(raw, "not_ready_polls", None)
+        last_low = getattr(raw, "last_low", None)
         reason = "accepted"
         if channel == "ground":
             reason = "near_clipped" if status == 3 else "near"
         elif channel == "suppressed":
-            if status == 7:
+            if polls == 0:
+                reason = "unconfirmed_ready_edge"
+            elif native and last_low is not None and time.monotonic() - last_low > self._measurement_period_ms / 1000.0 + 0.01:
+                reason = "stale_ready_edge"
+            elif status == 7:
                 reason = "wrap_failure"
             elif status not in self._pass_statuses:
                 reason = "signal_failure" if status == 2 else "excluded_status"
@@ -339,7 +357,10 @@ class VL53L1XNode(Node):
             stamp_ns=stamp.sec * 10**9 + stamp.nanosec, sequence=sequence,
             source="st" if native else "wrapper", channel=channel, reason=reason,
             range_status=status, distance_mm=raw.distance_mm if native else raw,
-            stream_count=count, stream_state=state, quality=raw.quality if native else None,
+            stream_count=raw.stream_count if native else None,
+            not_ready_polls=polls, ready_edge=bool(polls) if polls is not None else None,
+            low_age_ms=(time.monotonic() - last_low) * 1000 if last_low is not None else None,
+            quality=raw.quality if native else None,
             signal_mcps=raw.signal_mcps / 65536 if native else None,
             low_signal=raw.signal_mcps < int(self._min_signal * 65536) if native else None,
             ambient_mcps=raw.ambient_mcps / 65536 if native else None,
@@ -354,7 +375,8 @@ class VL53L1XNode(Node):
         sensor, self._sensor = self._sensor, None
         if sensor is None:
             return
-        self._last_stream = None
+        self._not_ready_polls = 0
+        self._last_low = None
         try:
             sensor.stop_ranging()
         except Exception:

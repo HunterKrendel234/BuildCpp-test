@@ -19,6 +19,7 @@ class RangeChannelTests(unittest.TestCase):
 
     def configure(self, diagnostics=False):
         self.publishers = {}
+        self.count = 0
 
         def publisher(_type, topic, _qos):
             self.publishers[topic] = Mock()
@@ -47,9 +48,17 @@ class RangeChannelTests(unittest.TestCase):
         if diagnostics:
             self.trace = self.publishers["/rangefinder/range/diagnostics"].publish
 
-    def read(self, mm, status=0):
+    def read(self, mm, status=0, *, count=None, edge=True):
+        if mm is not None:
+            if edge:
+                self.api.read.return_value = None
+                self.assertIsNone(self.node._read_measurement(self.api))
+            if count is None:
+                count = 128 if self.count == 255 else self.count + 1
+            self.count = count
         self.api.read.return_value = (
-            None if mm is None else driver._RangingMeasurement(distance_mm=mm, range_status=status)
+            None if mm is None else driver._RangingMeasurement(
+                stream_count=count, distance_mm=mm, range_status=status, signal_mcps=65536)
         )
         sample = self.node._read_measurement(self.api)
         if sample is not None:
@@ -87,6 +96,10 @@ class RangeChannelTests(unittest.TestCase):
         stamp = driver.Range().header.stamp
         stamp.sec, stamp.nanosec = 42, 17
         self.node.get_clock().now().to_msg.return_value = stamp
+        api.GetMeasurementDataReady.side_effect = lambda *_: 0
+        self.assertIsNone(self.node._read_measurement(api))
+        api.GetMeasurementDataReady.reset_mock()
+        api.GetMeasurementDataReady.side_effect = ready
         self.node._queue_sample(10., *self.node._read_measurement(api))
         self.trace.assert_not_called()
         self.publish()
@@ -99,7 +112,7 @@ class RangeChannelTests(unittest.TestCase):
         self.assertEqual(self.reports(), [dict(
             stamp_ns=42000000017, sequence=1, source="st", channel="ground",
             reason="near_clipped", range_status=3, distance_mm=10,
-            stream_count=255, stream_state="first", quality=37, signal_mcps=.25,
+            stream_count=255, not_ready_polls=1, ready_edge=True, low_age_ms=0., quality=37, signal_mcps=.25,
             low_signal=True, ambient_mcps=.5, sigma_mm=1.5)])
 
     def test_rejection_does_not_evict_or_duplicate_a_pending_range(self):
@@ -119,22 +132,95 @@ class RangeChannelTests(unittest.TestCase):
         self.flight.assert_called_once()
         self.ground.assert_not_called()
 
-    def test_equal_ranges_stream_wrap_repeat_gap_and_restart(self):
+    def test_constant_stream_count_and_identical_values_with_ready_edges(self):
         self.configure(True)
-        for count in (255, 128, 128, 131, 132):
-            if count == 132:
-                self.node._close_sensor()
-                self.node._sensor = Mock()
-            self.api.read.return_value = driver._RangingMeasurement(
-                stream_count=count, distance_mm=10, range_status=0, signal_mcps=65536)
-            self.node.get_clock().now().to_msg.return_value = driver.Range().header.stamp
-            self.node._queue_sample(10., *self.node._read_measurement(self.api))
+        for count in (1, 1, 1, 255, 128, 128, 130):
+            self.read(120, count=count)
             self.publish()
-        self.assertEqual([r["stream_state"] for r in self.reports()],
-                         ["first", "next", "repeated", "gap", "first"])
-        self.assertTrue(all(not r["low_signal"] and r["reason"] == "near" for r in self.reports()))
-        self.assertEqual(self.ground.call_count, 5)
+        self.assertEqual(self.flight.call_count, 7)
+        self.assertTrue(all(r["ready_edge"] for r in self.reports()))
+        self.assertEqual([r["stream_count"] for r in self.reports()], [1, 1, 1, 255, 128, 128, 130])
+        self.ground.assert_not_called()
+
+    def test_stuck_high_even_with_changing_count_status_or_value(self):
+        for diagnostic in (False, True):
+            self.configure(diagnostic)
+            for i, (count, mm, status, edge) in enumerate((
+                (1, 120, 0, False), (1, 120, 0, True), (2, 120, 0, False),
+                (1, 10, 3, False), (2, 10, 0, False), (1, 10, 0, True),
+                (1, 80, 7, True), (1, 120, 0, False), (1, 120, 0, True),
+            )):
+                self.clock.monotonic.return_value = 10. + i
+                self.read(mm, status, count=count, edge=edge)
+                self.publish()
+                if diagnostic:
+                    self.node._publish_rejected()
+            self.assertEqual([c.args[0].header.stamp.sec for c in self.flight.call_args_list], [11, 18])
+            self.assertEqual([c.args[0].header.stamp.sec for c in self.ground.call_args_list], [15])
+            if diagnostic:
+                self.assertEqual([r["sequence"] for r in self.reports()
+                                  if r["reason"] == "unconfirmed_ready_edge"], [1, 3, 4, 5, 8])
+
+    def test_clear_of_rejected_data_and_reopen_require_new_edge(self):
+        self.configure(True)
+        self.read(None)
+        self.read(None)
+        self.read(120, 2, edge=False)
+        self.node._publish_rejected()
+        self.assertEqual(self.reports()[-1]["not_ready_polls"], 2)
+        self.read(120, edge=False)
+        self.publish()
+        self.read(None)
+        self.node._close_sensor()
+        self.node._sensor = Mock()
+        self.read(120, edge=False)
+        self.publish()
         self.flight.assert_not_called()
+        self.read(120)
+        self.publish()
+        self.flight.assert_called_once()
+
+    def test_poll_delayed_between_two_quick_reads_or_before_publish(self):
+        self.configure(True)
+        self.read(None)
+        self.clock.monotonic.return_value += 1.
+        self.read(120, edge=False)
+        self.publish()
+        self.node._publish_rejected()
+        self.assertEqual(self.reports()[-1]["reason"], "stale_ready_edge")
+        self.read(None)
+        self.clock.monotonic.return_value += .080
+        self.read(120, edge=False)
+        self.clock.monotonic.return_value += .040
+        self.publish()
+        self.flight.assert_not_called()
+        self.read(120)
+        self.publish()
+        self.flight.assert_called_once()
+
+    def test_slow_read_consumes_edge_and_stuck_high_never_refreshes(self):
+        sensor = self.node._sensor
+        sample = driver._RangingMeasurement(stream_count=1, distance_mm=120, range_status=0)
+        polls = iter([None] + [sample] * 20 + [None] * 7)
+        calls = 0
+
+        def read(_device):
+            nonlocal calls
+            self.clock.monotonic.return_value += 1.0 if calls == 1 else .1
+            calls += 1
+            return next(polls)
+
+        self.api.read.side_effect = read
+        self.node._stop.wait = Mock()
+        self.node._log_error = Mock()
+        with patch.object(self.node, "_open_sensor", side_effect=lambda *_: self.node._stop.set()) as reopen:
+            self.node._read_loop(None, self.api)
+        self.assertEqual(calls, 28)
+        reopen.assert_called_once()
+        sensor.close.assert_called_once()
+        self.assertIn("did not become ready", self.node._log_error.call_args.args[0])
+        self.node._sample_ready.trigger.assert_not_called()
+        self.assertIsNone(self.node._pending_sample)
 
     def test_no_fresh_trace_for_interrupted_superseded_or_expired_results(self):
         self.configure(True)
