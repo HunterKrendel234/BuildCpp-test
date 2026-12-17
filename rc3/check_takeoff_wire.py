@@ -1,11 +1,9 @@
-"""Receive the installed MAVROS plugins' actual #132 and #84 on isolated loopback."""
+"""Receive the installed MAVROS plugins' actual #132 and #84 on a private simulated USB link."""
 from collections import deque
 import math
-from pathlib import Path
-import socket
+import os
 import struct
 import subprocess
-from tempfile import TemporaryDirectory
 
 
 RAW_TOPIC = "/mavros/setpoint_raw/local"
@@ -48,37 +46,19 @@ def decode(frame):
 
 
 class Wire:
-    def __init__(self, resources):
-        from ament_index_python.packages import get_package_prefix, get_package_share_directory
+    def __init__(self, resources, port, arguments):
         from check_graph import stop_component
         from height_fixture import isolated
-        import yaml
 
         isolated()
-        self.peer = resources.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-        self.peer.bind(("127.0.0.1", 0))
-        self.peer.setblocking(False)
-        endpoint = self.peer.getsockname()
-        assert endpoint[0] == "127.0.0.1"
-        share = Path(get_package_share_directory("clover_bringup"))
-        config = yaml.safe_load((share / "config/mavros_px4.yaml").read_text(encoding="utf-8"))
-        sensor_key = "/**/distance_sensor"
-        mapping = yaml.safe_load(config[sensor_key]["ros__parameters"]["config"])
-        mapping["/rangefinder/range/ekf"] = mapping.pop("/rangefinder/range")
-        params = {
-            "/**": {"ros__parameters": {
-                "plugin_allowlist": ["distance_sensor", "setpoint_raw"],
-                "fcu_url": f"udp://127.0.0.1:14550@127.0.0.1:{endpoint[1]}",
-                "gcs_url": "", "fcu_protocol": "v2.0", "tgt_system": 1, "tgt_component": 1}},
-            sensor_key: {"ros__parameters": {"config": yaml.safe_dump(mapping)}},
-            "/**/setpoint_raw": config["/**/setpoint_raw"],
-        }
-        directory = Path(resources.enter_context(TemporaryDirectory(dir="/tmp")))
-        path = directory / "takeoff-udp.yaml"
-        path.write_text(yaml.safe_dump(params), encoding="utf-8")
-        exe = Path(get_package_prefix("mavros")) / "lib/mavros/mavros_node"
-        self.process = subprocess.Popen([str(exe), "--ros-args", "--params-file", str(path)],
-                                        cwd=directory, start_new_session=True)
+        assert arguments["fcu_url"].startswith("serial:///dev/ttyACM0:")
+        self.peer = port
+        self.buffer = bytearray()
+        # Forward the complete IncludeLaunchDescription, including plugin list,
+        # subscriber configuration, FCU URL, target IDs and GCS settings.
+        self.process = subprocess.Popen(
+            ["ros2", "launch", "mavros", "node.launch",
+             *(f"{key}:={value}" for key, value in arguments.items())], start_new_session=True)
         resources.callback(stop_component, self.process)
         self.ranges, self.controls, self.ros_controls = [], [], []
         self.pending = deque()
@@ -94,10 +74,19 @@ class Wire:
         assert self.process.poll() is None, "MAVROS exited"
         while True:
             try:
-                data, address = self.peer.recvfrom(4096)
+                chunk = os.read(self.peer, 4096)
             except BlockingIOError:
+                break
+            assert chunk, "serial port closed"
+            self.buffer.extend(chunk)
+        while len(self.buffer) >= 3:
+            magic, length = self.buffer[:2]
+            assert magic in (253, 254), (magic, length)
+            size = length + (12 if magic == 253 else 8)
+            if len(self.buffer) < size:
                 return
-            assert address == ("127.0.0.1", 14550), address
+            data = bytes(self.buffer[:size])
+            del self.buffer[:size]
             msgid, value = decode(data)
             if msgid == 132:
                 self.ranges.append(value)
@@ -131,7 +120,7 @@ class Wire:
 
     def verify(self, rig):
         # The ROS subscribers observe expected values only. Neither observer
-        # can supply a plant input or synthesize a missing UDP datagram.
+        # can supply a plant input or synthesize a missing serial frame.
         assert not self.pending and len(self.ranges) == self.confirmed
         assert 0 <= len(rig.ekf) - self.confirmed <= 1
         for (_, _, cm), msg in zip(self.ranges, rig.ekf):
@@ -141,7 +130,7 @@ class Wire:
         for (xy, vz, mask), (point, expected, requested) in zip(self.controls, self.ros_controls):
             assert mask == requested and abs(vz-expected) < 1e-6
             assert (xy is None and point is None) or math.dist(xy, point) < 1e-6
-        print("Running installed MAVROS loopback #132 and #84", self.confirmed, len(self.controls),
+        print("Running installed MAVROS virtual USB #132 and #84", self.confirmed, len(self.controls),
               "first #132 (min, max, current cm)", self.ranges[0], flush=True)
 
 

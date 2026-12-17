@@ -1,0 +1,206 @@
+# ==============================================================================
+# Основные настройки Clover (соответствуют clover.launch и aruco.launch v0.25)
+# После изменения параметров перезапустите стек: sudo systemctl restart clover
+# ==============================================================================
+
+# Only pixracer_test.launch.py selects this profile by default.
+# The production service ignores it. Set false here to use the standard path in tests.
+test_profiles:
+  pixracer_ekf2_vl53l1x:
+    near_takeoff: true
+
+features:
+  camera: true           # основная камера (main_camera)
+  # Для полётов по карте меток ArUco установите все четыре параметра ниже в true.
+  aruco: false           # общий переключатель ArUco
+  aruco_detect: false    # распознавание одиночных меток
+  aruco_map: false       # локализация по карте меток
+  aruco_vpe: false       # передача позиции и курса по карте в PX4
+  optical_flow: true     # навигация по Optical Flow
+  rangefinder: true      # лазерный дальномер VL53L1X
+  leds: true             # светодиодная лента WS281x
+  mavros: true           # связь с полётным контроллером PX4
+  web: true              # web_video_server и веб-панель
+
+# Основные параметры ArUco (как в оригинальном aruco.launch v0.25)
+aruco:
+  map: map.txt           # файл карты из ~/maps/ (например: map.txt, cmit.txt)
+  length: 0.22           # размер стороны одиночных маркеров вне карты, м (v0.25)
+  placement: floor       # расположение карты: floor (пол) или ceiling (потолок)
+  dictionary: 2          # словарь OpenCV: 2 = DICT_4X4_250
+  known_vertical: map    # выравнивание по вертикали (map или "" для отключения)
+
+# ==============================================================================
+# Расширенные настройки узлов
+# ==============================================================================
+
+aruco_map:
+  map_file: map.txt
+  dictionary: 2
+  frame_id: aruco_map
+  markers_parent_frame: aruco_map
+  markers_child_frame_prefix: aruco_
+  known_vertical: map
+  flip_vertical: false
+  auto_flip: false
+
+aruco_detect:
+  enabled: true
+  dictionary: 2
+  max_fps: 15.0  # Camera and optical flow keep the 30 Hz capture cadence.
+  debug_fps: 10.0
+  adaptive_thresh_constant: 7.0
+  adaptive_thresh_win_size_min: 3
+  adaptive_thresh_win_size_max: 23
+  adaptive_thresh_win_size_step: 10
+  min_marker_perimeter_rate: 0.075
+  polygonal_approx_accuracy_rate: 0.03
+  corner_refinement_method: 1  # SUBPIX avoids the CONTOUR assertion in OpenCV 4.6.
+  estimate_poses: true
+  send_tf: true
+  use_map_markers: true
+  length: 0.22
+  frame_id_prefix: aruco_
+  transform_timeout: 0.1
+  known_vertical: map
+  auto_flip: false
+
+optical_flow:
+  enabled: true
+  roi: 128
+  roi_rad: 0.8
+  min_stddev: 2.0
+  allow_tf_gyro_fallback: true  # Use stamped TF when IMU rates do not cover the image pair.
+  calc_flow_gyro: true   # PX4 v1.13 LPE gyro compensation requires finite samples.
+  disable_on_vpe: false  # A ROS pose does not establish that LPE fused the measurement.
+  local_frame: map
+  fcu_frame: base_link
+
+vpe_publisher:
+  frame_id: aruco_map
+  offset_frame_id: aruco_map
+  offset_timeout: 3.0
+  publish_pose_cov: false
+  local_frame: map
+  child_frame: base_link
+  force_init: true
+  force_init_timeout: 5.0
+  force_init_duration: 5.0
+
+camera_ros:
+  role: video
+  width: 960
+  height: 720
+  sensor_mode: "1296:972"  # OV5647 full-field 2x2 binning; matches the 4:3 calibration.
+  format: RGB888  # libcamera RGB888 is ROS bgr8 on this platform.
+  frame_id: main_camera_optical
+  camera_info_file: fisheye_cam_960x720.yaml
+  ExposureTimeMode: 1  # Manual shutter. ExposureShort only biases the auto shutter.
+  AnalogueGainMode: 0   # Automatic gain with the shutter held fixed.
+  ExposureTime: 5000   # Microseconds. Normal indoor lighting.
+  # For either preset, comment out the active ExposureTime above before uncommenting:
+  # ExposureTime: 1500  # Bright hall / Clover 5 shutter.
+  # ExposureTime: 8500  # Dim room, more light at the cost of more motion blur.
+  Sharpness: 1.5
+  Contrast: 1.0
+  NoiseReductionMode: 1  # Fast
+  use_node_time: false  # Preserve sensor capture time in the ROS clock domain.
+  FrameDurationLimits: [33333, 33333]
+
+# Крепление камеры по умолчанию в Clover: direction_z=down, direction_y=backward.
+camera_tf:
+  parent_frame: base_link
+  child_frame: main_camera_optical
+  x: 0.05
+  y: 0.0
+  z: -0.07
+  roll: 3.1415926
+  pitch: 0.0
+  yaw: -1.5707963
+
+camera_splitter:
+  input_image_topic: /main_camera/image_raw_original
+  input_camera_info_topic: /main_camera/camera_info_original
+  output_image_topic: /main_camera/image_raw
+  output_camera_info_topic: /main_camera/camera_info
+  throttled_image_topic: /main_camera/image_raw_throttled
+  output_width: 320
+  output_height: 240
+  output_fps: 35.0  # Capture is 30 Hz. Leave headroom for callback arrival jitter.
+  throttled_fps: 5.0
+  jpeg_quality: 85
+
+rangefinder_tf:
+  parent_frame: base_link
+  child_frame: rangefinder
+  x: 0.0
+  y: 0.0
+  z: -0.05
+  roll: 0.0
+  pitch: 1.5707963268
+  yaw: 0.0
+
+rangefinder:
+  i2c_bus: 1
+  i2c_address: 41
+  ranging_mode: 3  # Long mode supports the configured 4 m maximum.
+  frame_id: rangefinder
+  topic: /rangefinder/range
+  timing_budget_ms: 100
+  min_signal: 0.4  # MCPS
+  pass_statuses: [0, 6, 11]
+  min_range: 0.0  # Primary channel. The separate /ekf channel always advertises at least 5 cm.
+  max_range: 4.0
+  field_of_view: 0.471239
+
+led:
+  led_count: 72
+  gpio_pin: 21
+  brightness: 64
+  hardware_enabled: true
+  startup_effect: fill
+  startup_rgb: [255, 255, 255]
+  led_notify: true
+  low_battery_cell_voltage: 3.6
+  battery_cell_count: 3  # Used when MAVROS only reports pack voltage.
+  mode_colors:
+    acro: [245, 155, 0]
+    stabilized: [30, 180, 50]
+    altctl: [255, 255, 40]
+    posctl: [50, 100, 220]
+    offboard: [220, 20, 250]
+    # Optional overrides: auto_land, auto_rtl, auto_mission, rattitude.
+  blink_rate: 2.0
+  blink_fast_rate: 4.0
+  fade_period: 0.5
+  wipe_period: 0.5
+  flash_delay: 0.1
+  rainbow_period: 5.0
+
+mavros:
+  fcu_conn: auto  # auto, usb, or uart
+  fcu_url: ""  # An explicit MAVROS URL overrides fcu_conn.
+  fcu_baud: 921600
+  # Permanent UDP broadcast to QGroundControl on 14550, with replies on 14555.
+  # Other modes: udp-b (until first reply), udp (manual), tcp (5760), false.
+  gcs_bridge: tcp
+  # gcs_url: "udp://0.0.0.0:14555@192.168.11.2:14550"  # Optional explicit override.
+  tgt_system: "1"
+  tgt_component: "1"
+
+clover_web:
+  host: 127.0.0.1
+  port: 8000
+  status_rate_hz: 2.0
+  stale_timeout_sec: 3.0
+
+simple_offboard:
+  local_frame: map
+  fcu_frame: base_link
+  terrain_frame_mode: range
+  reference_frames:
+    - main_camera_optical=map
+    - body=map
+    - base_link=map
+    - navigate_target=map
+  setpoint_rate: 30.0

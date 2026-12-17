@@ -48,6 +48,8 @@ ROS_DOMAIN_ID=63 stage python3 -B "$tests/check_offboard.py"
 ROS_DOMAIN_ID=64 stage python3 -B "$tests/check_graph.py"
 ROS_DOMAIN_ID=65 stage python3 -B "$tests/check_graph.py" --pose-cov
 ROS_DOMAIN_ID=66 stage python3 -B "$tests/check_graph.py" --mavros
+ROS_DOMAIN_ID=80 stage timeout 50s python3 -uB /bench/check_profile_launch.py clover.launch.py
+ROS_DOMAIN_ID=81 stage timeout 50s python3 -uB /bench/check_profile_launch.py pixracer_test.launch.py
 for pair in 78:baseline 75:hold 76:example 77:show 79:wire; do
   ROS_DOMAIN_ID="${pair%:*}" stage timeout 75s python3 -uB /bench/check_takeoff_ros.py "${pair#*:}"
 done

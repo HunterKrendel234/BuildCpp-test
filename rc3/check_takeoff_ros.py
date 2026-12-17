@@ -3,10 +3,13 @@ from contextlib import ExitStack
 import math
 import os
 from pathlib import Path
+import runpy
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, "/src/ws/src/clover_bringup/tests")
@@ -32,7 +35,7 @@ def isolation(case):
 
 
 class Rig:
-    def __init__(self, executor, node, sensor, plant, enabled, udp=None):
+    def __init__(self, executor, node, sensor, plant, enabled, link=None):
         from clover_msgs.msg import NavTarget
         from clover_msgs.srv import Navigate
         from geometry_msgs.msg import PoseStamped
@@ -45,7 +48,7 @@ class Rig:
 
         self.node, self.executor = node, executor
         self.sensor, self.plant, self.enabled = sensor, plant, enabled
-        self.udp = udp
+        self.link = link
         self.state = State(connected=True, armed=False, mode="STABILIZED", system_status=3)
         self.heart = node.create_publisher(State, FC + "state", 10)
         self.pose = node.create_publisher(PoseStamped, FC + "local_position/pose", 10)
@@ -60,7 +63,7 @@ class Rig:
         self.server = None
         node.create_service(SetMode, FC + "set_mode", self.mode)
         node.create_service(CommandBool, FC + "cmd/arming", self.arm)
-        raw = "/mavros/setpoint_raw/local" if udp else FC + "setpoint_raw/local"
+        raw = "/mavros/setpoint_raw/local" if link else FC + "setpoint_raw/local"
         node.create_subscription(PositionTarget, raw, self.setpoint, 50)
         node.create_subscription(NavTarget, "/simple_offboard/target", self.target, 10)
         node.create_subscription(Range, RANGE, self.primary.append, qos_profile_sensor_data)
@@ -99,8 +102,8 @@ class Rig:
 
     def setpoint(self, msg):
         xy, command = signal_for(msg)
-        if self.udp:
-            self.udp.ros_controls.append((xy, msg.velocity.z, msg.type_mask))
+        if self.link:
+            self.link.ros_controls.append((xy, msg.velocity.z, msg.type_mask))
             return
         self.receive_command(xy, command, msg.type_mask)
 
@@ -127,7 +130,7 @@ class Rig:
         assert self.enabled and len(self.ekf) < len(self.sensor.issued)
         row = self.sensor.issued[len(self.ekf)]
         self.ekf.append(msg)
-        if self.udp:
+        if self.link:
             assert round(msg.range * 1000) == row.mm
             return
         data = distance_packet(row, msg)
@@ -135,8 +138,8 @@ class Rig:
 
     def update(self):
         from geometry_msgs.msg import PoseStamped, TransformStamped
-        if self.udp:
-            self.udp.poll(self)
+        if self.link:
+            self.link.poll(self)
         old = self.xy
         for _ in range(2):
             command = "H"
@@ -149,7 +152,7 @@ class Rig:
                     self.xy = tuple(p + ratio*(g-p) for p, g in zip(self.xy, self.goal_xy))
             elif self.state.armed and self.state.mode == "AUTO.LAND":
                 command = "V -0.3"
-            row = self.udp.step(self, command) if self.udp else self.plant.step(command)
+            row = self.link.step(self, command) if self.link else self.plant.step(command)
             if self.state.armed and self.state.mode == "AUTO.LAND" and not row.air:
                 self.state.armed, self.state.system_status = False, 3
                 self.heartbeat()
@@ -197,19 +200,19 @@ class Rig:
                   and self.pose.get_subscription_count() and self.source.get_subscription_count()
                   and driver._ground_publisher.get_subscription_count()
                   and driver._publisher.get_subscription_count()
-                  and (not self.udp or self.udp.ready(self))
+                  and (not self.link or self.link.ready(self))
                   and (not self.enabled or driver._ekf_publisher.get_subscription_count() >= 2),
                   "Missing takeoff test endpoints", 15.)
         self.node.create_timer(.1, self.heartbeat)
         self.node.create_timer(.02, self.update)
-        self.advance(4500 if self.udp else 3200)
+        self.advance(4500 if self.link else 3200)
         status = self.call(self.ready)
         assert self.ground and not self.primary and not self.arms and not self.modes
         assert status.success == self.enabled, (status.message, self.row)
         if self.enabled:
             assert len(self.ekf) >= 30 and abs(self.row.z-.1) <= .04, self.row
-        if self.udp:
-            assert self.row.rng and not self.row.baro and self.udp.confirmed >= 40, self.row
+        if self.link:
+            assert self.row.rng and not self.row.baro and self.link.confirmed >= 40, self.row
         print("Running ground", self.row, "ready", status.success, status.message, flush=True)
 
     def check_landing(self):
@@ -227,8 +230,8 @@ class Rig:
         assert 0 <= len(self.sensor.issued) - len(self.ekf) <= 1
         assert all(msg.range < .05 for msg in self.ground)
         assert all(msg.range >= .05 for msg in self.primary)
-        if self.udp:
-            self.udp.verify(self)
+        if self.link:
+            self.link.verify(self)
         # Inspect the first subscriber callback after each changed odometry
         # observation. These times don't represent internal PX4 scheduling.
         history = self.plant.rows
@@ -255,14 +258,14 @@ def hold(rig):
     print("Running physical six-second hold", bounds, "last", rig.row, flush=True)
     assert plateau[-1].ms - plateau[0].ms >= 6000
     assert bounds[0] >= .06 and bounds[1] <= .14, bounds
-    if rig.udp:
+    if rig.link:
         assert rig.start and not any(r.air for r in rig.plant.rows if r.ms <= rig.start.ms + 1000)
         assert any(r.baro for r in plateau) and rig.row.counter != rig.start.counter
     assert rig.state.mode == "OFFBOARD" and rig.state.armed and rig.targets[-1].active
     rig.body(.5)
     rig.wait(lambda: abs(rig.row.rise-.60) <= .05 and abs(rig.row.speed) <= .05,
              "second climb did not settle", 10.)
-    if not rig.udp:
+    if not rig.link:
         # A horizontal navigate_target step must retain the old *goal*,
         # even though EKF local Z has changed relative to the floor.
         result = rig.call(rig.nav, x=.25, y=0., z=0., speed=.5, yaw=0.,
@@ -272,7 +275,7 @@ def hold(rig):
         assert math.dist(rig.xy, (.25, 0.)) < .02 and abs(rig.row.rise-.60) <= .04, rig.row
         print("Running relative target held altitude", rig.xy, rig.row.rise, flush=True)
     assert max(r.rise for r in rig.plant.rows) <= .70
-    if not rig.udp:
+    if not rig.link:
         # A long XY leg must not starve the vertical feedback loop.
         # The previous fixed split would limit VZ to 0.0742 m/s.
         start = len(rig.outputs)
@@ -286,7 +289,7 @@ def hold(rig):
         assert math.dist(rig.xy, (1.25, 0.)) < .02 and abs(rig.row.rise-.75) < .04, rig.row
         assert max(r.rise for r in rig.plant.rows) < .83
         print("Running diagonal", rig.xy, rig.row.rise, "early VZ", max(climb), flush=True)
-    if rig.udp:
+    if rig.link:
         assert rig.row.rng and rig.row.z_resets > plateau[-1].z_resets
         assert any(command == "V 0.0" and mask == 0xDC7 for _, _, _, command, mask in rig.outputs)
     assert rig.call(rig.land).success
@@ -314,6 +317,54 @@ def example(rig):
         stop_component(proc)
 
 
+def installed_plan(resources, entry):
+    """Resolve the installed launch defaults. Keep the fixture in charge of process lifetime."""
+    from ament_index_python.packages import get_package_share_directory
+    from launch import LaunchContext
+    from launch.actions import DeclareLaunchArgument
+    from launch.utilities import normalize_to_list_of_substitutions, perform_substitutions
+    import yaml
+
+    share = Path(get_package_share_directory("clover_bringup"))
+    launch_dir = share / "launch"
+    ctx = LaunchContext()
+    if entry != "clover.launch.py":
+        wrapper = runpy.run_path(str(launch_dir / entry))["generate_launch_description"]()
+        include, = wrapper.entities
+        def resolve(value):
+            return perform_substitutions(ctx, normalize_to_list_of_substitutions(value))
+        for key, value in include.launch_arguments:
+            ctx.launch_configurations[resolve(key)] = resolve(value)
+    normal = runpy.run_path(str(launch_dir / "clover.launch.py"))
+    for action in normal["generate_launch_description"]().entities:
+        if isinstance(action, DeclareLaunchArgument):
+            action.execute(ctx)
+    assert Path(ctx.launch_configurations["config_file"]) == share / "config/clover.yaml"
+
+    def record(*args, **kwargs):
+        return SimpleNamespace(**kwargs)
+
+    build = normal["_launch_camera"]
+    # Capture launch outputs only. No replacement of any profile input.
+    with patch.dict(build.__globals__, Node=record, IncludeLaunchDescription=record):
+        actions = build(ctx)
+    recorded = [a for a in actions if isinstance(a, SimpleNamespace)]
+    mavros, = [dict(a.launch_arguments) for a in recorded if hasattr(a, "launch_arguments")]
+    generated = Path(mavros["config_yaml"])
+    if generated != share / "config/mavros_px4.yaml":
+        assert generated.parent == Path("/tmp")
+        resources.callback(generated.unlink, missing_ok=True)
+    params = {"/" + a.name: {"ros__parameters": a.parameters[0]} for a in recorded
+              if getattr(a, "name", "") in ("simple_offboard", "vl53l1x_node")}
+    assert len(params) == 2
+    directory = Path(resources.enter_context(TemporaryDirectory()))
+    path = directory / "installed.yaml"
+    path.write_text(yaml.safe_dump(params), encoding="utf-8")
+    print("Running installed plan", entry, "profile", ctx.launch_configurations["profile"],
+          "MAVROS", mavros["fcu_url"], flush=True)
+    return str(path), mavros
+
+
 def main(case, resources):
     isolation(case)
     import rclpy
@@ -321,31 +372,35 @@ def main(case, resources):
     from rclpy.executors import SingleThreadedExecutor
     from clover_peripherals.vl53l1x_node import VL53L1XNode
     from check_graph import stop_component
+    from check_profile_launch import virtual_usb
 
     enabled = case != "baseline"
-    flag = "near_takeoff:=" + str(enabled).lower()
-    rclpy.init(args=["--ros-args", "-p", "hardware_enabled:=false", "-p", flag,
-                     "-r", "/mavros/state:=" + FC + "state",
-                     "-r", "/mavros/cmd/arming:=" + FC + "cmd/arming",
-                     "-r", "/mavros/set_mode:=" + FC + "set_mode"])
+    port = virtual_usb(resources)
+    config, mavros = installed_plan(resources, "pixracer_test.launch.py" if enabled else "clover.launch.py")
+    # Only the FCU feedback and service endpoints belong to the simulator.
+    remaps = []
+    for suffix in ("state", "cmd/arming", "set_mode", "local_position/pose"):
+        remaps.extend(["-r", "/mavros/" + suffix + ":=" + FC + suffix])
+    rclpy.init(args=["--ros-args", "--params-file", config, *remaps])
     executor = SingleThreadedExecutor()
     with patch.dict(sys.modules, {"VL53L1X": None}):
         driver = VL53L1XNode()
-    assert driver.get_parameter("hardware_enabled").value is False
+    assert driver._worker is None and driver.get_parameter("hardware_enabled").value is True
     assert driver.get_parameter("near_takeoff").value is enabled
     node = rclpy.create_node("takeoff_mock_fixture")
     executor.add_node(driver)
     executor.add_node(node)
-    udp, remaps = None, []
+    link = None
     if case == "wire":
-        from check_takeoff_wire import RAW_TOPIC, Wire
-        udp = Wire(resources)
-        remaps = ["-r", FC + "setpoint_raw/local:=" + RAW_TOPIC]
-    plant = Plant(external=udp is not None)
-    rig = Rig(executor, node, Sensor(driver), plant, enabled, udp)
+        from check_takeoff_wire import Wire
+        link = Wire(resources, port, mavros)
+    else:
+        remaps.extend(["-r", "/mavros/setpoint_raw/local:=" + FC + "setpoint_raw/local"])
+    plant = Plant(external=link is not None)
+    rig = Rig(executor, node, Sensor(driver), plant, enabled, link)
     exe = Path(get_package_prefix("clover_core")) / "lib/clover_core/simple_offboard"
-    rig.server = subprocess.Popen([str(exe), "--ros-args", "-p", "mavros:=takeoff_mock",
-                                   "-p", "terrain_frame_mode:=range", "-p", flag, *remaps], start_new_session=True)
+    rig.server = subprocess.Popen([str(exe), "--ros-args", "--params-file", config, *remaps],
+                                  start_new_session=True)
     try:
         rig.prepare()
         if case == "baseline":
