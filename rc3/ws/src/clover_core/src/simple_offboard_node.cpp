@@ -63,6 +63,7 @@
 #include <clover_msgs/srv/set_yaw_rate.hpp>
 
 #include "height_guard.hpp"
+#include "local_pose_time.hpp"
 #include "ev_profile.hpp"
 #include "offboard_command.hpp"
 
@@ -611,7 +612,13 @@ private:
         height_.invalidate("invalid local position", height_time());
         return;
       }
-      height_.local(height_time(), stamp_ns(pose.header), pose.pose.position.z);
+      const auto stamp = stamp_ns(pose.header);
+      // Keep height observation and command admission serialized. Never
+      // publish another target using the previous pose during this wait.
+      const auto received = local_pose_time(stamp, [this]() { return height_time(); },
+        [](auto delay) { std::this_thread::sleep_for(delay); });
+      height_.local(received, stamp, pose.pose.position.z);
+      if (!HeightGuard::fresh(stamp, received.ros)) return;
       local_position_ = pose;
       local_position_received_ = SteadyClock::now();
     }

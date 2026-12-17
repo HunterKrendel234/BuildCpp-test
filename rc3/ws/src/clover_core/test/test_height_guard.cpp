@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 #include "height_guard.hpp"
+#include "local_pose_time.hpp"
 
 namespace clover_core
 {
@@ -38,6 +39,50 @@ G ready()
   for (int i = 0; i <= 2000; i += 100) sample(g, i);
   EXPECT_EQ(g.problem(time_at(2000), true), nullptr);
   return g;
+}
+
+TEST(HeightGuard, LocalPoseWaitsForItsRealStampOnlyOnce)
+{
+  for (const int64_t delta : {-1, 0, 1, 900000, 1000000, 1000001, 100000000}) {
+    auto arrival = time_at(2040);
+    auto stamp = arrival.ros + delta;
+    int calls = 0;
+    auto t = local_pose_time(stamp, [&]() {return arrival;},
+      [&](std::chrono::nanoseconds d) {
+        ++calls;
+        EXPECT_EQ(d.count(), delta);
+        arrival.ros += d.count();
+        arrival.tick += d;
+      });
+    EXPECT_EQ(calls, int(delta > 0 && delta <= 1000000));
+    auto g = ready();
+    g.local(t, stamp, .08);
+    EXPECT_EQ(g.problem(t, true) == nullptr, delta <= 1000000);
+  }
+}
+
+TEST(HeightGuard, DeferredPoseCannotHideClockFaultReplayOrVerticalReset)
+{
+  for (const int advance : {-1, 0, 1, 400}) {
+    auto g = ready();
+    g.begin();
+    g.position_stream(true);
+    auto arrival = time_at(2040);
+    const auto stamp = arrival.ros + 900000;
+    int calls = 0;
+    auto t = local_pose_time(stamp, [&]() {return arrival;},
+      [&](auto) {++calls; arrival = time_at(2040 + advance);});
+    EXPECT_EQ(calls, 1);
+    g.local(t, stamp, advance == 1 ? -2.0 : .08);
+    EXPECT_TRUE(g.faulted());
+    EXPECT_NE(g.problem(t, false), nullptr);
+  }
+  auto g = ready();
+  g.begin();
+  auto t = time_at(2041);
+  g.local(t, t.ros, .08);
+  g.local(t, t.ros, .08);
+  EXPECT_TRUE(g.faulted());
 }
 
 TEST(HeightGuard, GroundReportsFirstResetWithoutShorteningRecovery)
