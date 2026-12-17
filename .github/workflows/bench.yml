@@ -1,13 +1,13 @@
-name: RC3 EKF2 ARM64 isolation
+name: RC4 EKF2 ARM64 isolation
 on:
   push:
-    branches: ['bench/rc3-height-db6a63e']
+    branches: ['bench/rc4-autoarm-3021fa8']
 
 permissions:
   contents: read
 
 concurrency:
-  group: rc3-${{ github.ref }}-${{ github.sha }}
+  group: rc4-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -18,16 +18,16 @@ jobs:
       github.event.repository.private == false &&
       github.event.repository.fork == false &&
       github.event_name == 'push' && github.actor_id == '122013461' &&
-      github.ref == 'refs/heads/bench/rc3-height-db6a63e'
+      github.ref == 'refs/heads/bench/rc4-autoarm-3021fa8'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Verify the stock RC3 and three v0.24 examples
+      - name: Verify the stock RC4 and three v0.24 examples
         run: bash rc3/source.sh
-      - name: Prepare ARM64 Jazzy with the RC3 Cyclone DDS backport
+      - name: Prepare ARM64 Jazzy with the RC4 Cyclone DDS backport
         run: |
           set -euo pipefail
           docker buildx build --platform linux/arm64 --output "type=local,dest=$RUNNER_TEMP/deps/rmw" \

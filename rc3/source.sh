@@ -4,11 +4,11 @@ test "$(uname -m)" = aarch64
 . /etc/os-release
 test "$ID:$VERSION_ID" = ubuntu:24.04
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-upstream=db6a63ecf729d6d3541a88c4e733158b6d507bb9
+upstream=3021fa819b061b7ed5794aa458fbb4238d63f946
 archive="$RUNNER_TEMP/rc3.tar.gz"
 src="$RUNNER_TEMP/rc3"
 curl -fsS --retry 3 "https://codeload.github.com/HunterKrendel234/CloverOS/tar.gz/$upstream" -o "$archive"
-echo "05a7cc1e2fd10bfdf087a2e3e4505ea9ffb3de1cbfab95466a5d72dba7853219  $archive" | sha256sum --strict --status -c -
+echo "980daaa750fdab37b414d52927ddfa82a6555046ab945b6f13ba997268b1c7ec  $archive" | sha256sum --strict --status -c -
 mkdir "$src" "$RUNNER_TEMP/out"
 # Only public upstream paths used by the build and offline compatibility checks.
 paths=('ws/src/*' 'system/bin/*' system/clover-growroot system/clover-show system/clover-wifi-manager.py
@@ -33,8 +33,10 @@ SAMPLES
 
 mkdir "$RUNNER_TEMP/deps"
 cd "$src"
-# Compile the original in the same workspace to keep ROS / compiler versions identical.
-cp ws/src/clover_core/src/simple_offboard_node.cpp ws/src/clover_core/src/stock_node.cpp
+# Preserve the original RC3 negative control on the current RC4 workspace.
+stock=ws/src/clover_core/src/stock_node.cpp
+curl -fsS --retry 3 "https://raw.githubusercontent.com/HunterKrendel234/CloverOS/db6a63ecf729d6d3541a88c4e733158b6d507bb9/ws/src/clover_core/src/simple_offboard_node.cpp" -o "$stock"
+echo "ff95a3ee4c684d56ebcacd9066064a7e050cc4df83d32bb454c7f70886782448  $stock" | sha256sum --strict --status -c -
 cp -R "$GITHUB_WORKSPACE/rc3/ws/src/." ws/src/
 cmake=ws/src/clover_core/CMakeLists.txt
 sed -n '/^add_executable(simple_offboard /,/^install(TARGETS simple_offboard /p' "$cmake" |
