@@ -1202,6 +1202,22 @@ private:
     if (commit && !map_anchor_) map_anchor_ = anchor;
   }
 
+  // Repeated set_position calls must not rebaseline a displaced floor or
+  // marker. This projection is a comparison only, never a setpoint.
+  tf2::Vector3 registered_point_locked(const PointStamped & goal)
+  {
+    const auto & frame = goal.header.frame_id;
+    auto it = registered_frames_.find(frame);
+    if (it == registered_frames_.end()) {
+      tf2::Transform relative;
+      const auto tf = tf_buffer_.lookupTransform("aruco_map", frame, tf2::TimePointZero);
+      check_transform_stamp(tf.header);
+      tf2::fromMsg(tf.transform, relative);
+      it = registered_frames_.emplace(frame, *map_anchor_ * relative).first;
+    }
+    return it->second * tf2::Vector3(goal.point.x, goal.point.y, goal.point.z);
+  }
+
   Vector3Stamped resolve_velocity(Vector3Stamped velocity)
   {
     velocity.header.stamp = builtin_interfaces::msg::Time{};
@@ -1850,6 +1866,7 @@ private:
       const bool uses_map = map_xy || map_z || map_yaw || map_velocity ||
         ((position_control || next_type == VELOCITY) && marker_frame(frame_id));
       const bool guarded = position_control || uses_map || auto_arm || height_.active();
+      auto projection = next_local_pose.pose.position;
       if (direct_attitude) {
         height_.end();  // Keep the navigation fault latched.
       } else if (guarded || height_.faulted()) {
@@ -1860,6 +1877,21 @@ private:
         }
         try {
           check_map_locked(uses_map);
+          if (map_anchor_ && map_xy) {
+            const auto xy = registered_point_locked(next_position);
+            projection.x = xy.x();
+            projection.y = xy.y();
+          }
+          if (map_anchor_ && map_z) {
+            projection.z = registered_point_locked(next_altitude).z();
+          }
+          const auto & resolved = next_local_pose.pose.position;
+          if ((map_xy && !(std::hypot(projection.x - resolved.x,
+              projection.y - resolved.y) <= EvTransition::xy_noise)) ||
+            (map_z && !(std::abs(projection.z - resolved.z) <= EvTransition::rng_noise)))
+          {
+            throw tf2::TransformException("ArUco command disagrees with the registered map");
+          }
         } catch (const tf2::TransformException &) {
           height_.invalidate("unverified ArUco map");
           throw;
@@ -1869,11 +1901,7 @@ private:
       const auto publish_stamp = now();
       // Preserve the projection of each accepted component across timer ticks
       // and partial commands. Several small map shifts must not accumulate.
-      if (!map_xy_ || std::isfinite(x)) {
-        accepted_projection_.x = next_local_pose.pose.position.x;
-        accepted_projection_.y = next_local_pose.pose.position.y;
-      }
-      if (!map_z_ || std::isfinite(z)) accepted_projection_.z = next_local_pose.pose.position.z;
+      accepted_projection_ = projection;
       if (next_local_yaw && (!map_yaw_ || std::isfinite(yaw))) accepted_yaw_ = *next_local_yaw;
       map_xy_ = map_xy;
       map_z_ = map_z;
@@ -2083,6 +2111,7 @@ private:
     }
     setpoint_stream_started_.reset();
     map_anchor_.reset();
+    registered_frames_.clear();
     map_xy_ = map_z_ = map_yaw_ = map_velocity_ = false;
     setpoint_type_ = NONE;
     nav_from_sp_flag_ = false;
@@ -2172,6 +2201,7 @@ private:
   CommandHistory command_history_;
   HeightGuard height_;
   std::optional<tf2::Transform> map_anchor_;
+  std::map<std::string, tf2::Transform> registered_frames_;
   geometry_msgs::msg::Point accepted_projection_;
   float accepted_yaw_{0};
   bool map_xy_{false}, map_z_{false}, map_yaw_{false}, map_velocity_{false};

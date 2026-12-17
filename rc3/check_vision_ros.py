@@ -26,7 +26,7 @@ def main():
     import rclpy
     from ament_index_python.packages import get_package_prefix
     from clover_msgs.msg import NavTarget
-    from clover_msgs.srv import GetTelemetry, Navigate, SetVelocity
+    from clover_msgs.srv import GetTelemetry, Navigate, SetPosition, SetVelocity
     from geometry_msgs.msg import PoseStamped, TransformStamped
     from mavros_msgs.msg import Mavlink, ParamEvent, PositionTarget, State
     from mavros_msgs.srv import CommandBool, SetMode
@@ -198,6 +198,7 @@ def main():
     ready = node.create_client(Trigger, "/simple_offboard/height_ready")
     navigate = node.create_client(Navigate, "/navigate")
     velocity = node.create_client(SetVelocity, "/set_velocity")
+    position = node.create_client(SetPosition, "/set_position")
     telemetry = node.create_client(GetTelemetry, "/get_telemetry")
 
     def call(client, request):
@@ -370,6 +371,11 @@ def main():
         assert response.success, response.message
         arrived("floor", (0.5, -0.5, 0.5))
         publish_map(node.get_clock().now().to_msg(), 0.0, floor=0.06)
+        arrived("floor", (0.5, -0.5, 0.56))
+        # A new Show frame with the same numerical coordinates must not
+        # authorize another drift increment by replacing the reference.
+        response = call(position, SetPosition.Request(frame_id="floor", z=0.5, yaw=math.nan))
+        assert response.success, response.message
         arrived("floor", (0.5, -0.5, 0.56))
         begin = len(outputs)
         publish_map(node.get_clock().now().to_msg(), 0.0, floor=0.12)
