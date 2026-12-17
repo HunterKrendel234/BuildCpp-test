@@ -175,5 +175,65 @@ TEST(HeightGuard, AsynchronousFlightStreamsWithIndependentRates)
   g.odometry(time_at(5520), next.ros, odom(5520, 1.84, 1, .5));
   EXPECT_TRUE(g.faulted());
 }
+// Interleaved 5 Hz solution status and 20 Hz odometry. An absolute
+// horizontal fix alone must never re-enable a position stream.
+TEST(HeightGuard, CorroborateVisualReacquisitionAcrossBothArrivalOrders)
+{
+  for (int variant = 0; variant < 17; ++variant) {
+    SCOPED_TRACE(variant);
+    G g;
+    auto packet = [](int ms, uint8_t counter) {
+        return Px4Odometry{static_cast<uint64_t>(10000 + ms) * 1000, 0.8, 0, counter,
+          0.0015, 0.25, 0.5, 0, 0, 0, 0, 1, 0.008, 0.008};
+      };
+    auto other = [&g](int ms) {
+        const auto t = time_at(ms);
+        g.local(t, t.ros, .8);
+        g.range(t, t.ros, .8);
+        g.echo(t, t.ros, {static_cast<uint32_t>(10000 + ms), .8});
+      };
+    auto status = [&g](int ms, uint16_t flags) {
+        const auto t = time_at(ms);
+        g.solution(t, t.ros, {static_cast<uint64_t>(10000 + ms) * 1000, flags});
+      };
+    const auto t0 = time_at(100);
+    const auto t = time_at(200);
+    auto prev = packet(100, 255);
+    g.odometry(t0, t0.ros, prev);
+    other(100);
+    status(100, variant == 12 ? 0x37f : 0x16f);
+    g.begin();
+    g.position_stream(variant != 10);
+    if (variant == 1) status(175, 0x37f);
+    if (variant != 2) {
+      g.vision(t, {t.ros, variant == 14 ? 1.0 : 0.25, .5, .8, 0});
+    }
+    auto after = packet(200, 1);
+    after.var_x = after.var_y = .005;
+    after.x -= .062;
+    after.y -= .042;
+    after.yaw -= .0037;
+    if (variant == 3) after.z -= 4.582596;
+    if (variant == 4) after.reset_counter = 2;
+    if (variant == 5) after.reset_counter = 0;
+    if (variant == 6) after.variance = .01;
+    if (variant == 7) after.var_x = .008;
+    if (variant == 8) after.yaw = .25;
+    if (variant == 9) after.x = 2;
+    g.odometry(t, t.ros, after, variant != 11);
+    if (variant < 2) ASSERT_TRUE(g.verifying());
+    if (variant != 1 && variant != 13) status(230, variant == 15 ? 0x10 : 0x37f);
+    for (int ms = 250; ms <= 600; ms += 50) {
+      const auto now = time_at(ms);
+      after.time_usec = static_cast<uint64_t>(10000 + ms) * 1000;
+      if (variant == 16 && ms == 250) after.z += .06;
+      g.odometry(now, now.ros, after, true);
+      other(ms);
+    }
+    ASSERT_FALSE(g.verifying());
+    EXPECT_EQ(g.faulted(), variant >= 2);
+    EXPECT_EQ(g.alignments(), variant < 2 ? 1u : 0u);
+  }
+}
 }  // namespace
 }  // namespace clover_core

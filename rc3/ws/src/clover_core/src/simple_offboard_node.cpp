@@ -63,6 +63,7 @@
 #include <clover_msgs/srv/set_yaw_rate.hpp>
 
 #include "height_guard.hpp"
+#include "ev_profile.hpp"
 #include "offboard_command.hpp"
 
 using namespace std::chrono_literals;
@@ -248,15 +249,33 @@ public:
         std::lock_guard<std::mutex> lock(telemetry_mutex_);
         height_.invalidate("near-only rangefinder sample");
       }, subscription_options);
+    ev_profile_ = std::make_unique<EvProfile>(
+      *this, topic("param/get_parameters"), topic("param/event"));
+    aligned_sub_ = create_subscription<PoseStamped>(
+      "/vpe_publisher/aligned_vision", rclcpp::SensorDataQoS(),
+      [this](PoseStamped::ConstSharedPtr msg) {
+        if (msg->header.frame_id != local_frame_) return;
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        const auto & p = msg->pose.position;
+        tf2::Quaternion q;
+        tf2::fromMsg(msg->pose.orientation, q);
+        const auto yaw = std::abs(q.length2() - 1.0) < 1e-5 ? tf2::getYaw(q) : NAN;
+        height_.vision(height_time(), {stamp_ns(msg->header), p.x, p.y, p.z, yaw});
+      }, subscription_options);
     px4_sub_ = create_subscription<mavros_msgs::msg::Mavlink>(
       "/uas1/mavlink_source", rclcpp::SensorDataQoS().keep_last(100),
       [this](mavros_msgs::msg::Mavlink::ConstSharedPtr msg) {
         if (msg->sysid != 1 || msg->compid != 1 || msg->header.frame_id != "ep:1000" ||
-          (msg->msgid != 331 && msg->msgid != 132)) return;
+          (msg->msgid != 331 && msg->msgid != 132 && msg->msgid != 230)) return;
         std::lock_guard<std::mutex> lock(telemetry_mutex_);
-        if (msg->msgid == 331) {
+        if (msg->msgid == 230) {
+          height_.solution(height_time(), stamp_ns(msg->header),
+            decode_px4_solution(*msg).value_or(Px4Solution{}));
+        } else if (msg->msgid == 331) {
           if (auto sample = decode_px4_odometry(*msg)) {
-            height_.odometry(height_time(), stamp_ns(msg->header), *sample);
+            height_.odometry(height_time(), stamp_ns(msg->header), *sample,
+              state_.armed && state_.connected && state_.mode == "OFFBOARD" &&
+              current_heartbeat(state_) && ev_profile_->confirmed());
           } else {
             height_.invalidate("invalid PX4 ODOMETRY");
           }
@@ -311,6 +330,7 @@ public:
             throw std::runtime_error("Pilot owns the armed vehicle");
           }
           check_height_locked();
+          if (height_.verifying()) throw std::runtime_error("Verifying visual alignment");
           response->success = true;
           // A scheduled Show compares this opaque token with the one it
           // observed at Start, even if the source has since recovered.
@@ -486,6 +506,9 @@ private:
 
   void check_height_locked()
   {
+    if (height_.verifying() && !ev_profile_->confirmed()) {
+      height_.invalidate("lost verified EKF2 profile");
+    }
     if (!current_heartbeat(state_)) {
       height_.invalidate("stale FCU heartbeat stamp");
       throw OffboardError("state_watchdog_timeout", "Stale FCU heartbeat stamp");
@@ -503,6 +526,8 @@ private:
       std::lock_guard<std::mutex> lock(telemetry_mutex_);
       command_history_.observe(
         state_, state, receipt_age(state_received_) > state_timeout_.seconds(), land_only_in_offboard_);
+      ev_profile_->connection(state.connected && current_heartbeat(state),
+        !state_.connected || receipt_age(state_received_) > state_timeout_.seconds());
       height_.state(!state.connected || !current_heartbeat(state), !state.armed, state.mode == "OFFBOARD",
         !state_.connected || receipt_age(state_received_) > state_timeout_.seconds());
       if (state_.armed && !state.armed) height_.invalidate("FCU disarmed");
@@ -637,6 +662,19 @@ private:
     }
   }
 
+  void wait_for_alignment()
+  {
+    // The telemetry group and the timer remain free. A delayed Show frame
+    // or navigate_wait must never observe an arrival in the disputed frame.
+    while (rclcpp::ok()) {
+      {
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        if (!height_.verifying() || height_.problem(height_time(), false)) return;
+      }
+      std::this_thread::sleep_for(5ms);
+    }
+  }
+
   void get_telemetry(
     const clover_msgs::srv::GetTelemetry::Request & request,
     clover_msgs::srv::GetTelemetry::Response & response)
@@ -644,6 +682,7 @@ private:
     const rclcpp::Time latest(0, 0, get_clock()->get_clock_type());
     response.frame_id = request.frame_id.empty() ? local_frame_ : request.frame_id;
     const bool relative_to_target = !target_frame_.empty() && response.frame_id == target_frame_;
+    if (relative_to_target) wait_for_alignment();
     const auto & frame_id = relative_to_target ? local_frame_ : response.frame_id;
     response.x = response.y = response.z = NAN;
     response.lat = response.lon = response.alt = NAN;
@@ -726,7 +765,7 @@ private:
       {
         std::lock_guard<std::recursive_mutex> lock(control_mutex_);
         std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
-        if (!target_active_ || timed_out(target_tf_, local_position_timeout_) ||
+        if (!target_active_ || height_.verifying() || timed_out(target_tf_, local_position_timeout_) ||
           height_.problem(height_time(), !state_.armed) || !state_.connected ||
           !state_.armed || state_.mode != "OFFBOARD" ||
           receipt_age(state_received_) > state_timeout_.seconds()) {
@@ -1079,6 +1118,31 @@ private:
     return static_cast<float>(tf2::getYaw(transformed.quaternion));
   }
 
+  // Only while holding both control and telemetry locks. Never prolong a
+  // loss timeout with a periodic brake, even when confirmation later fails.
+  void brake_once_locked()
+  {
+    if (brake_sent_ || !height_.active() || !is_position_control(setpoint_type_) ||
+      !setpoint_stream_started_ || wait_armed_ || land_request_pending_ ||
+      command_history_.transition_interrupted || !state_.connected || !state_.armed ||
+      state_.mode != "OFFBOARD" || receipt_age(state_received_) > state_timeout_.seconds() ||
+      !current_heartbeat(state_)) return;
+    try {
+      check_manual_control_locked();
+      PositionTarget brake;
+      brake.header.stamp = now();
+      brake.header.frame_id = local_frame_;
+      brake.coordinate_frame = PositionTarget::FRAME_LOCAL_NED;
+      brake.type_mask = PositionTarget::IGNORE_PX | PositionTarget::IGNORE_PY |
+        PositionTarget::IGNORE_PZ | PositionTarget::IGNORE_AFX | PositionTarget::IGNORE_AFY |
+        PositionTarget::IGNORE_AFZ | PositionTarget::IGNORE_YAW | PositionTarget::IGNORE_YAW_RATE;
+      position_raw_pub_->publish(brake);
+      brake_sent_ = true;
+    } catch (const std::runtime_error & error) {
+      RCLCPP_WARN(get_logger(), "Height fault, brake suppressed: %s", error.what());
+    }
+  }
+
   void publish(const rclcpp::Time & stamp)
   {
     if (setpoint_type_ == NONE) {
@@ -1097,6 +1161,19 @@ private:
     position_raw_msg_.header.stamp = stamp;
 
     const bool position_control = is_position_control(setpoint_type_);
+    height_.position_stream(position_control && !wait_armed_ && !land_request_pending_);
+    if (height_.verifying()) {
+      brake_once_locked();
+      return;
+    }
+    if (alignment_seen_ != height_.alignments()) {
+      alignment_seen_ = height_.alignments();
+      if (setpoint_type_ == NAVIGATE || setpoint_type_ == NAVIGATE_GLOBAL) {
+        nav_start_ = local_position_;
+        nav_start_.header.stamp = stamp;
+      }
+      RCLCPP_INFO(get_logger(), "Revalidated visual alignment and local height");
+    }
     if (position_control) {
       try {
         setpoint_pose_local_ = resolve_position(setpoint_position_, setpoint_altitude_);
@@ -1193,6 +1270,7 @@ private:
       }
       target.position = position_msg_.pose.position;
       position_raw_pub_->publish(target);
+      brake_sent_ = false;
       if (!setpoint_tf_.child_frame_id.empty() &&
         rclcpp::Time(setpoint_tf_.header.stamp, get_clock()->get_clock_type()) < stamp)
       {
@@ -1394,7 +1472,6 @@ private:
     double latitude, double longitude, float thrust, float speed, std::string frame_id,
     bool auto_arm, bool & success, std::string & response_message)
   {
-    const auto stamp = now();
     success = false;
     const CommandGuard command(busy_);
     try {
@@ -1405,6 +1482,8 @@ private:
       // Show's existing emergency controller calls set_attitude without
       // auto_arm. It cannot consume a position or restart navigation.
       const bool direct_attitude = request_type == ATTITUDE && !auto_arm;
+      if (!direct_attitude) wait_for_alignment();
+      const auto stamp = now();
       {
         std::lock_guard<std::mutex> telemetry_lock(telemetry_mutex_);
         check_state_locked();
@@ -1621,6 +1700,7 @@ private:
         height_.end();  // Keep the navigation fault latched.
       } else if (guarded || height_.faulted()) {
         check_height_locked();
+        if (height_.verifying()) throw std::runtime_error("Verifying visual alignment");
         if (height_.revision() != height_revision) {
           throw std::runtime_error("Height changed while preparing the setpoint");
         }
@@ -1824,26 +1904,8 @@ private:
       // of the new odometry. Replace it once with a frame-independent zero
       // velocity request, only while this stream still owns armed OFFBOARD.
       // No mode request, no retry and no stream masking the FCU loss timeout.
-      if (height_.active() && height_.faulted() && is_position_control(setpoint_type_) &&
-        setpoint_stream_started_ && !wait_armed_ && !land_request_pending_ &&
-        !command_history_.transition_interrupted && state_.connected && state_.armed &&
-        state_.mode == "OFFBOARD" && receipt_age(state_received_) <= state_timeout_.seconds() &&
-        current_heartbeat(state_))
-      {
-        try {
-          check_manual_control_locked();
-          PositionTarget brake;
-          brake.header.stamp = now();
-          brake.header.frame_id = local_frame_;
-          brake.coordinate_frame = PositionTarget::FRAME_LOCAL_NED;
-          brake.type_mask = PositionTarget::IGNORE_PX | PositionTarget::IGNORE_PY |
-            PositionTarget::IGNORE_PZ | PositionTarget::IGNORE_AFX | PositionTarget::IGNORE_AFY |
-            PositionTarget::IGNORE_AFZ | PositionTarget::IGNORE_YAW | PositionTarget::IGNORE_YAW_RATE;
-          position_raw_pub_->publish(brake);
-        } catch (const std::runtime_error & error) {
-          RCLCPP_WARN(get_logger(), "Height fault, brake suppressed: %s", error.what());
-        }
-      }
+      if (height_.faulted()) brake_once_locked();
+      brake_sent_ = false;
       height_.end();
     }
     setpoint_stream_started_.reset();
@@ -1934,6 +1996,10 @@ private:
   mavros_msgs::msg::State state_;
   CommandHistory command_history_;
   HeightGuard height_;
+  bool brake_sent_{false};
+  uint64_t alignment_seen_{0};
+  std::unique_ptr<EvProfile> ev_profile_;
+  rclcpp::Subscription<PoseStamped>::SharedPtr aligned_sub_;
   const std::string height_session_{
     "height/" + std::to_string(SteadyClock::now().time_since_epoch().count()) + "/"};
   std::optional<SteadyClock::time_point> state_received_, local_position_received_;

@@ -13,11 +13,25 @@ namespace clover_core
 
 struct Px4Odometry
 {
+  static constexpr double unknown = std::numeric_limits<double>::quiet_NaN();
+
   uint64_t time_usec;
   double z;   // ENU, m
   double vz;  // ENU, m/s
   uint8_t reset_counter;  // Aggregate for attitude, velocity and position. No delta_z.
   double variance;  // PX4 pose_covariance[11] in m^2
+  double x{unknown}, y{unknown};    // East, North, m
+  double vx{unknown}, vy{unknown};  // East, North, m/s
+  double yaw{unknown};  // ENU heading from East towards North, rad
+  double yaw_rate{unknown};  // Angular velocity projected onto Up, rad/s
+  double cos_tilt{unknown};  // Body Down dot local Down
+  double var_x{unknown}, var_y{unknown};  // East, North, m^2
+};
+
+struct Px4Solution
+{
+  uint64_t time_usec;  // estimator_status.timestamp, FCU clock
+  uint16_t flags;  // solution_status_flags, distinct from control_mode_flags
 };
 
 struct Px4Range
@@ -84,20 +98,69 @@ std::optional<Px4Odometry> decode_px4_odometry(
   }
 
   // PX4 v1.13.3 streams/ODOMETRY.hpp rotates NED velocity into body FRD.
-  // Project the whole vector onto Down with row 3 of R(q), then convert to Up.
+  // Reconstruct the FRD -> NED matrix and return East, North, Up.
+  const double n0 = (w * w + x * x - y * y - z * z) / norm2;
+  const double n1 = 2 * (x * y - w * z) / norm2;
+  const double n2 = 2 * (x * z + w * y) / norm2;
+  const double e0 = 2 * (x * y + w * z) / norm2;
+  const double e1 = (w * w - x * x + y * y - z * z) / norm2;
+  const double e2 = 2 * (y * z - w * x) / norm2;
+  const double d0 = 2 * (x * z - w * y) / norm2;
+  const double d1 = 2 * (y * z + w * x) / norm2;
+  const double d2 = (w * w - x * x - y * y + z * z) / norm2;
   const double vx = field<float>(msg, 36), vy = field<float>(msg, 40);
   const double vz = field<float>(msg, 44);
-  const double vd = (2 * (x * z - w * y) * vx + 2 * (y * z + w * x) * vy +
-    (w * w - x * x - y * y + z * z) * vz) / norm2;
-  if (!std::isfinite(vd)) {
+  if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(vz)) {
     return std::nullopt;
   }
+  const double var_n = field<float>(msg, 60), var_e = field<float>(msg, 60 + 6 * sizeof(float));
   const double variance = field<float>(msg, 60 + 11 * sizeof(float));
   // MAVLink marks the entire pose covariance unknown with NaN at index 0.
-  if (!std::isfinite(field<float>(msg, 60)) || !std::isfinite(variance) || variance <= 0) {
+  if (!std::isfinite(var_n) || !std::isfinite(variance) || variance <= 0) {
     return std::nullopt;
   }
-  return Px4Odometry{stamp, -down, -vd, field<uint8_t>(msg, 230), variance};
+  const double up = -(d0 * vx + d1 * vy + d2 * vz);
+  Px4Odometry result{stamp, -down, up, field<uint8_t>(msg, 230), variance};
+  // Preserve vertical monitoring when auxiliary observations are unavailable.
+  // A consumer requiring horizontal or heading data must check their validity.
+  const double north = field<float>(msg, 8), east = field<float>(msg, 12);
+  if (std::isfinite(east)) result.x = east;
+  if (std::isfinite(north)) result.y = north;
+  result.vx = e0 * vx + e1 * vy + e2 * vz;
+  result.vy = n0 * vx + n1 * vy + n2 * vz;
+  result.cos_tilt = d2;
+  if (std::hypot(n0, e0) > std::numeric_limits<float>::epsilon()) {
+    result.yaw = std::atan2(n0, e0);
+  }
+  // EKF2::PublishOdometry supplies gyro rates in FRD. This projection
+  // differs from the Euler heading derivative when the vehicle is tilted.
+  const double p = field<float>(msg, 48), q = field<float>(msg, 52), r = field<float>(msg, 56);
+  if (std::isfinite(p) && std::isfinite(q) && std::isfinite(r)) {
+    result.yaw_rate = -(d0 * p + d1 * q + d2 * r);
+  }
+  if (std::isfinite(var_e) && var_e > 0) result.var_x = var_e;
+  if (var_n > 0) result.var_y = var_n;
+  return result;
+}
+
+// MAVLink ESTIMATOR_STATUS (230). PX4 streams the primary estimator's
+// solution flags at byte 40. The eight preceding floats are diagnostics.
+template<class Msg>
+std::optional<Px4Solution> decode_px4_solution(
+  const Msg & msg, uint8_t sysid = 1, uint8_t compid = 1)
+{
+  using px4_wire::field;
+  if (!px4_wire::valid(msg, sysid, compid, 230, 41, 42)) {
+    return std::nullopt;
+  }
+  const auto stamp = field<uint64_t>(msg, 0);
+  // MAVLink 2 can omit a zero high byte. PX4 v1.13.3 mirrors bits 3/4
+  // into 8/9, so a short message cannot assert horizontal validity.
+  const uint16_t flags = msg.len == 42 ? field<uint16_t>(msg, 40) : field<uint8_t>(msg, 40);
+  if (!stamp || (msg.len == 41 && (flags & 0x18u))) {
+    return std::nullopt;
+  }
+  return Px4Solution{stamp, flags};
 }
 
 // MAVROS 2.16 maps Range.INFRARED to MAV_DISTANCE_SENSOR_LASER. PX4 reports

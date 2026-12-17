@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <numbers>
 #include <string>
 #include <vector>
 
@@ -48,6 +50,11 @@ Packet range()
   return Packet{132, 14, {0x0190000000010001ULL, 0x0000011900000008ULL}};
 }
 
+Packet solution()
+{
+  return Packet{230, 42, {0x100000001ULL, 0, 0, 0, 0, 0x037f}};
+}
+
 TEST(Px4Height, ConvertsNedToEnuAndPreservesCounterRollover)
 {
   auto packet = odometry();
@@ -78,6 +85,127 @@ TEST(Px4Height, ProjectsAllThreeFrdVelocityComponents)
   const auto pitch = decode_px4_odometry(packet);
   ASSERT_TRUE(pitch);
   EXPECT_DOUBLE_EQ(pitch->vz, 1.0);
+  EXPECT_TRUE(std::isnan(pitch->yaw));  // no horizontal projection of Forward
+  EXPECT_DOUBLE_EQ(pitch->cos_tilt, 0.0);
+}
+
+TEST(Px4Height, OrdersEnuCoordinatesVariancesAndHeading)
+{
+  auto packet = odometry();
+  packet.put(8, 3.25f);    // North
+  packet.put(12, -2.0f);   // East
+  packet.put(36, 1.0f);
+  packet.put(40, -2.0f);
+  packet.put(56, 0.25f);  // gyro Down
+  packet.put(60, 0.125f);
+  packet.put(84, 0.0625f);
+  const auto north = decode_px4_odometry(packet);
+  ASSERT_TRUE(north);
+  EXPECT_DOUBLE_EQ(north->x, -2.0);
+  EXPECT_DOUBLE_EQ(north->y, 3.25);
+  EXPECT_DOUBLE_EQ(north->vx, -2.0);
+  EXPECT_DOUBLE_EQ(north->vy, 1.0);
+  EXPECT_DOUBLE_EQ(north->var_x, 0.0625);
+  EXPECT_DOUBLE_EQ(north->var_y, 0.125);
+  EXPECT_DOUBLE_EQ(north->variance, 0.0025f);
+  EXPECT_DOUBLE_EQ(north->yaw, std::numbers::pi / 2);
+  EXPECT_DOUBLE_EQ(north->yaw_rate, -0.25);
+  EXPECT_DOUBLE_EQ(north->cos_tilt, 1.0);
+  packet.put(20, 0.70710678f);
+  packet.put(32, 0.70710678f);  // facing East
+  const auto east = decode_px4_odometry(packet);
+  ASSERT_TRUE(east);
+  EXPECT_DOUBLE_EQ(east->yaw, 0.0);
+  EXPECT_DOUBLE_EQ(east->vx, 1.0);
+  EXPECT_DOUBLE_EQ(east->vy, 2.0);
+}
+
+TEST(Px4Height, ProjectsTiltedBodyRatesAndVelocity)
+{
+  // q = (1,2,3,4) / sqrt(30). Rows of R(FRD->NED) are
+  // (-20,4,22), (20,-10,20), (10,28,4), all divided by 30.
+  for (const float sign : {-1.0f, 1.0f}) {
+    auto packet = odometry();
+    for (unsigned i = 0; i < 4; ++i) {
+      packet.put(20 + 4 * i, sign * (i + 1) / std::sqrt(30.0f));
+    }
+    packet.put(36, 1.0f);
+    packet.put(40, 2.0f);
+    packet.put(44, -3.0f);
+    packet.put(48, 0.5f);
+    packet.put(52, -1.0f);
+    packet.put(56, 2.0f);
+    const auto sample = decode_px4_odometry(packet);
+    ASSERT_TRUE(sample);
+    EXPECT_NEAR(sample->vx, -2.0, 1e-6);
+    EXPECT_NEAR(sample->vy, -2.6, 1e-6);
+    EXPECT_NEAR(sample->vz, -1.8, 1e-6);
+    EXPECT_NEAR(sample->yaw, -std::numbers::pi / 4, 1e-6);
+    EXPECT_NEAR(sample->yaw_rate, 0.5, 1e-6);
+    EXPECT_NEAR(sample->cos_tilt, 2.0 / 15, 1e-6);
+  }
+}
+
+TEST(Px4Height, MissingAuxiliaryFieldsCannotImplyAValidHorizontalEstimate)
+{
+  const Px4Odometry height_only{123, 0.3, 0.0, 2, 0.001};
+  for (const auto value : {height_only.x, height_only.y, height_only.vx, height_only.vy,
+      height_only.yaw, height_only.yaw_rate, height_only.cos_tilt, height_only.var_x,
+      height_only.var_y})
+  {
+    EXPECT_TRUE(std::isnan(value));
+  }
+  for (const float invalid : {std::numeric_limits<float>::quiet_NaN(),
+      std::numeric_limits<float>::infinity()})
+  {
+    for (const auto offset : {8, 12, 48, 52, 56, 84}) {
+      auto packet = odometry();
+      packet.put(84, 0.01f);
+      packet.put(offset, invalid);
+      const auto sample = decode_px4_odometry(packet);
+      ASSERT_TRUE(sample);
+      EXPECT_DOUBLE_EQ(sample->z, 1.25);
+      EXPECT_DOUBLE_EQ(sample->vz, -0.5);
+      if (offset == 8) EXPECT_TRUE(std::isnan(sample->y));
+      if (offset == 12) EXPECT_TRUE(std::isnan(sample->x));
+      if (offset >= 48 && offset <= 56) EXPECT_TRUE(std::isnan(sample->yaw_rate));
+      if (offset == 84) EXPECT_TRUE(std::isnan(sample->var_x));
+    }
+  }
+  for (const auto value : {0.0f, -0.1f}) {
+    auto packet = odometry();
+    packet.put(60, value);
+    packet.put(84, value);
+    const auto sample = decode_px4_odometry(packet);
+    ASSERT_TRUE(sample);
+    EXPECT_TRUE(std::isnan(sample->var_x));
+    EXPECT_TRUE(std::isnan(sample->var_y));
+  }
+}
+
+TEST(Px4Height, PreservesEstimatorSolutionFlagsAndBootTime)
+{
+  auto packet = solution();
+  for (const uint16_t flags : {0x016f, 0x037f, 0x033f, 0x0000}) {
+    packet.put(40, flags);
+    packet.put(36, std::numeric_limits<float>::quiet_NaN());  // unrelated accuracy
+    const auto sample = decode_px4_solution(packet);
+    ASSERT_TRUE(sample);
+    EXPECT_EQ(sample->time_usec, 0x100000001ULL);
+    EXPECT_EQ(sample->flags, flags);
+  }
+  packet.payload64[0] = 0;
+  EXPECT_FALSE(decode_px4_solution(packet));
+  packet = solution();
+  packet.len = 41;
+  EXPECT_FALSE(decode_px4_solution(packet));  // truncated validity flags
+  packet.put<uint8_t>(40, 0x07);
+  const auto short_sample = decode_px4_solution(packet);
+  ASSERT_TRUE(short_sample);
+  EXPECT_EQ(short_sample->flags, 0x07);  // never read stale padding at 41
+  packet.len = 40;
+  packet.payload64.resize(5);
+  EXPECT_FALSE(decode_px4_solution(packet));
 }
 
 TEST(Px4Height, RejectsInvalidOdometryAndVisualLoopback)
@@ -110,8 +238,9 @@ TEST(Px4Height, RejectsInvalidOdometryAndVisualLoopback)
 
 TEST(Px4Height, RequiresCorrectRouterEnvelopeAndPayloadLength)
 {
-  for (auto packet : {odometry(), range()}) {
+  for (auto packet : {odometry(), range(), solution()}) {
     const auto decode = [](const Packet & p) {
+        if (p.msgid == 230) return decode_px4_solution(p).has_value();
         return p.msgid == 331 ? decode_px4_odometry(p).has_value() : decode_px4_range(p).has_value();
       };
     ASSERT_TRUE(decode(packet));
@@ -140,12 +269,16 @@ TEST(Px4Height, RequiresCorrectRouterEnvelopeAndPayloadLength)
       wrong = packet;
       wrong.len = static_cast<uint8_t>(len);
       wrong.payload64.resize((len + 7) / 8);
-      const bool allowed = packet.msgid == 331 ? len >= 232 && len <= 233 : len >= 13 && len <= 39;
+      const bool allowed = packet.msgid == 331 ? len >= 232 && len <= 233 :
+        packet.msgid == 230 ? len == 42 : len >= 13 && len <= 39;
       EXPECT_EQ(decode(wrong), allowed) << "id=" << packet.msgid << ", len=" << len;
     }
   }
   EXPECT_FALSE(decode_px4_odometry(range()));
   EXPECT_FALSE(decode_px4_range(odometry()));
+  EXPECT_FALSE(decode_px4_solution(odometry()));
+  EXPECT_FALSE(decode_px4_solution(range()));
+  EXPECT_FALSE(decode_px4_solution(solution(), 0, 0));
 }
 
 TEST(Px4Height, AcceptsOnlyDownwardLaserFromInstanceZero)

@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <optional>
 
-#include "px4_height.hpp"
+#include "ev_transition.hpp"
 
 namespace clover_core
 {
@@ -25,7 +25,7 @@ public:
 
   // RC3 bench acceptance window. Three nominal 104 ms range periods plus
   // scheduling margin. Both source time and wall time must advance.
-  static constexpr int64_t max_age = 350000000;
+  static constexpr int64_t max_age = EvTransition::max_age;
   static constexpr int64_t window = 2000000000;
   static constexpr double range_noise = 0.10;  // EKF2_RNG_NOISE on this profile
   static constexpr double speed_limit = 3.0;   // larger of the two MPC_Z_VEL_MAX limits
@@ -73,7 +73,21 @@ public:
     observe(now);
   }
 
-  void odometry(Time now, int64_t stamp, const Px4Odometry & sample)
+  void vision(Time now, const EvTransition::Vision & sample)
+  {
+    transition_.vision(now.ros, sample);
+    observe(now);
+  }
+
+  void solution(Time now, int64_t stamp, const Px4Solution & sample)
+  {
+    if (!transition_.solution(now.ros, stamp, sample) && verifying()) {
+      invalidate("uncertain estimator status during visual alignment");
+    }
+    observe(now);
+  }
+
+  void odometry(Time now, int64_t stamp, const Px4Odometry & sample, bool confirmed = false)
   {
     if (!fresh(stamp, now.ros) || !sample.time_usec || !std::isfinite(sample.z) ||
       !std::isfinite(sample.vz) || !std::isfinite(sample.variance) || sample.variance <= 0)
@@ -82,12 +96,21 @@ public:
       return;
     }
     if (odom_.stamp) {
-      if (sample.reset_counter != last_.reset_counter) {
-        invalidate("PX4 odometry reset counter changed");
-      } else if (sample.time_usec <= last_.time_usec ||
+      if (sample.time_usec <= last_.time_usec ||
         sample.time_usec - last_.time_usec > max_age / 1000)
       {
         invalidate("PX4 odometry clock discontinuity");
+      } else if (sample.reset_counter != last_.reset_counter) {
+        if (!confirmed || !active_ || !position_stream_ || problem(now, false) ||
+          !transition_.start(now.tick, now.ros, stamp, last_, sample, observation()))
+        {
+          invalidate("PX4 odometry reset counter changed");
+        } else {
+          ++start_revision_;
+          since_.reset();
+        }
+      } else if (verifying() && (!confirmed || !transition_.advance(last_, sample))) {
+        invalidate("visual alignment continuity lost");
       } else {
         const double dt = (sample.time_usec - last_.time_usec) * 1e-6;
         const double residual = sample.z - last_.z - (sample.vz + last_.vz) * 0.5 * dt;
@@ -135,6 +158,7 @@ public:
   const char * problem(Time now, bool on_ground) const
   {
     if (fault_) return fault_;
+    if (transition_.expired(now.tick, now.ros)) return "visual alignment timed out";
     if (!primary_.current(now)) return "missing or stale primary range";
     if (!echo_.current(now)) return "missing or stale PX4 DISTANCE_SENSOR";
     if (!odom_.current(now)) return "missing or stale PX4 ODOMETRY";
@@ -165,8 +189,16 @@ public:
   void cancel() { clear(); }
   bool active() const { return active_; }
   bool faulted() const { return fault_ != nullptr; }
+  bool verifying() const { return transition_.pending(); }
+  uint64_t alignments() const { return alignments_; }
+  void position_stream(bool enabled) { position_stream_ = enabled; }
   void begin() { active_ = true; }
-  void end() { active_ = false; }
+  void end()
+  {
+    if (verifying()) invalidate("interrupted visual alignment");
+    active_ = false;
+    position_stream_ = false;
+  }
 
 private:
   struct Stream
@@ -197,6 +229,7 @@ private:
 
   void clear()
   {
+    transition_ = {};
     ++revision_;
     ++start_revision_;
     since_.reset();
@@ -220,6 +253,14 @@ private:
   void observe(Time now)
   {
     const auto * reason = problem(now, false);
+    if (verifying()) {
+      if (reason || !transition_.check(now.tick, now.ros, odom_.stamp, last_, observation())) {
+        invalidate(reason ? reason : "uncertain visual alignment");
+      } else if (!verifying()) {
+        ++alignments_;
+      }
+      return;
+    }
     if (reason && active_ && !fault_ && pose_.stamp && primary_.stamp && echo_.stamp && odom_.stamp) {
       invalidate(reason);
     } else if (reason || !consistent()) {
@@ -238,6 +279,13 @@ private:
     }
   }
 
+  EvTransition::Observation observation() const
+  {
+    return {pose_.stamp, primary_.stamp, echo_.stamp, local_z_, range_m_, echo_m_, echo_ms_};
+  }
+  EvTransition transition_;
+  uint64_t alignments_{0};
+  bool position_stream_{false};
   Stream pose_, odom_, echo_, primary_;
   std::optional<Time> since_;
   Px4Odometry last_{};

@@ -30,9 +30,17 @@ for package in clover_bringup clover_peripherals clover_compat clover_show clove
   PYTHONPATH="$PWD/src/$package:$PYTHONPATH" stage python3 -B -m unittest discover -s "src/$package/tests"
 done
 stage python3 -B /ci/check_legacy_flight.py
+(
+  failed=0
+  ROS_DOMAIN_ID=73 stage python3 -B /bench/check_show_ros.py
+  ROS_DOMAIN_ID=74 stage python3 -B /bench/check_vision_ros.py
+  exit "$failed"
+) &
+extra=$!
 ROS_DOMAIN_ID=70 stage python3 -B /bench/check_examples_ros.py flight.py
 ROS_DOMAIN_ID=71 stage python3 -B /bench/check_examples_ros.py flight_marker.py
 ROS_DOMAIN_ID=72 stage python3 -B /bench/check_examples_ros.py navigate_wait.py
+wait "$extra" || failed=1
 tests=src/clover_bringup/tests
 ROS_DOMAIN_ID=61 stage python3 -B "$tests/check_height.py" --stock
 ROS_DOMAIN_ID=62 stage python3 -B "$tests/check_height.py"

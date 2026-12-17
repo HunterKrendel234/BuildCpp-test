@@ -12,6 +12,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(mavros_msgs REQUIRED)
 find_package(OpenCV REQUIRED COMPONENTS core imgproc calib3d imgcodecs)
 find_package(rclcpp REQUIRED)
+find_package(rcl_interfaces REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -69,6 +70,7 @@ add_clover_component(
 add_executable(simple_offboard src/simple_offboard_node.cpp)
 target_compile_features(simple_offboard PUBLIC cxx_std_20)
 ament_target_dependencies(simple_offboard
+  rcl_interfaces
   builtin_interfaces
   clover_msgs
   geometry_msgs
