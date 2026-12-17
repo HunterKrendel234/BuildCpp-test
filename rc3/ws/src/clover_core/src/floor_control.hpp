@@ -46,6 +46,7 @@ public:
   void target(double d) { goal_ = d; }
   double error() const { return goal_ - travel_; }
   bool pending() const { return trial_.has_value(); }
+  bool acquired() const { return reference_.has_value(); }
 
   double velocity(double speed)
   {
@@ -200,18 +201,14 @@ public:
         // A ready edge alone cannot detect a frozen result register. A
         // repeated value at rest is normal. Require a change within the
         // freshness budget when velocity predicts movement exceeding
-        // the resolution of both ST readings, or sustained commanded
-        // motion exceeds the indoor accuracy. A small correction near
-        // hover can coexist with a stationary reflector.
+        // the resolution of both ST readings. A velocity setpoint alone
+        // does not imply immediate motion while braking or reversing.
+        // The cumulative demand check above remains independent of VZ.
         if (obs.range != previous_ ||
           (std::abs(error()) <= .001 && std::abs(o.vz) * period <= .001))
           moving_since_ = 0;
         if (!moving_since_ && std::abs(o.vz) * period > 2 * .001)
           moving_since_ = obs.range_stamp;
-        if (obs.range != previous_ || std::abs(command_) * (max_age * 1e-9) <= range_error)
-          requested_since_ = 0;
-        else if (!requested_since_) requested_since_ = range_stamp_;
-        if (requested_since_ && obs.range_stamp - requested_since_ >= max_age) return false;
         if (moving_since_ && obs.range_stamp - moving_since_ >= max_age) return false;
       } else {
         progress_ = obs.range;
@@ -241,7 +238,7 @@ private:
   bool timeout_seen_{false}, recovered_{false};
   std::optional<double> reference_;
   uint64_t start_us_{0};
-  int64_t range_stamp_{0}, moving_since_{0}, requested_since_{0};
+  int64_t range_stamp_{0}, moving_since_{0};
   double origin_, integrated_{}, travel_{}, goal_{};
   double progress_{}, demand_{}, previous_{}, vz_{};
   double command_{};

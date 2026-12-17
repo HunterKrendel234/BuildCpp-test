@@ -259,7 +259,11 @@ public:
   double floor_goal() const { return floor_->goal(); }
   double floor_error() const { return floor_->error(); }
   void floor_target(double d) { floor_->target(d); }
-  double floor_velocity(double speed) { return floor_->velocity(speed); }
+  double floor_velocity(double speed)
+  {
+    if (!active_ || !floor_ || fault_ || verifying() || !position_stream_) return 0.;
+    return floor_->velocity(speed);
+  }
   uint64_t alignments() const { return alignments_; }
   void position_stream(bool enabled) { position_stream_ = enabled; }
   void begin() { active_ = true; }
@@ -347,7 +351,8 @@ private:
     if (floor_ && !reason) {
       const bool pending = floor_->pending();
       if (!floor_->observe(odom_.stamp, last_, observation(), position_stream_)) {
-        invalidate("floor reference acquisition failed");
+        invalidate(floor_->acquired() ? "no range progress under commanded motion" :
+          "floor reference acquisition failed");
         return;
       }
       if (pending && !floor_->pending()) {

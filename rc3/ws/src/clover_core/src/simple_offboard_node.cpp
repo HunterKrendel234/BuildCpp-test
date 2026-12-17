@@ -1328,7 +1328,8 @@ private:
       if (setpoint_type_ == NAVIGATE || setpoint_type_ == NAVIGATE_GLOBAL) {
         nav_start_ = local_position_;
         nav_start_.header.stamp = stamp;
-        if (height_.floor_active()) floor_leg_z_ = height_.floor_error();
+        floor_xy_ = 0.;
+        floor_previous_ns_ = 0;
       }
       RCLCPP_INFO(get_logger(), "Revalidated navigation reference");
     }
@@ -1404,23 +1405,32 @@ private:
       setpoint_stream_started_ = SteadyClock::now();
     }
 
-    double vertical_speed = default_speed_;
+    const double floor_vz = position_control && height_.floor_active() && !wait_armed_ ?
+      height_.floor_velocity(setpoint_type_ == POSITION ? default_speed_ : nav_speed_) : 0.;
     if (setpoint_type_ == NAVIGATE || setpoint_type_ == NAVIGATE_GLOBAL) {
       const auto start = nav_start_.pose.position;
       const auto & end = setpoint_pose_local_.pose.position;
-      const double route_distance = height_.floor_active() ?
-        std::hypot(end.x - start.x, end.y - start.y, floor_leg_z_) : distance(start, end);
-      const double route_time = route_distance / nav_speed_;
-      double passed = route_time == 0.0 ? 1.0 :
-        std::clamp((stamp - rclcpp::Time(nav_start_.header.stamp,
-        get_clock()->get_clock_type())).seconds() / route_time, 0.0, 1.0);
+      double passed = 0.;
       if (wait_armed_) {
         nav_start_.header.stamp = stamp;
-        passed = 0.0;
-      }
-      vertical_speed = nav_speed_;
-      if (height_.floor_active() && passed < 1.0 && route_distance > 0. && floor_leg_z_ != 0.) {
-        vertical_speed *= std::abs(floor_leg_z_) / route_distance;
+      } else if (height_.floor_active()) {
+        // Keep vertical feedback available when a new horizontal leg starts.
+        // Integrate only the remaining XY speed, never retroactively apply
+        // the latest speed to the whole elapsed time.
+        const auto ns = stamp.nanoseconds();
+        if (floor_previous_ns_ && ns > floor_previous_ns_) {
+          const double dt = (ns - floor_previous_ns_) * 1e-9;
+          const double speed = nav_speed_;
+          floor_xy_ += dt * std::sqrt(std::max(0., speed * speed - floor_vz * floor_vz));
+        }
+        floor_previous_ns_ = ns;
+        const double xy = std::hypot(end.x - start.x, end.y - start.y);
+        passed = xy == 0. ? 1. : std::min(1., floor_xy_ / xy);
+      } else {
+        const double route_time = distance(start, end) / nav_speed_;
+        passed = route_time == 0.0 ? 1.0 :
+          std::clamp((stamp - rclcpp::Time(nav_start_.header.stamp,
+          get_clock()->get_clock_type())).seconds() / route_time, 0.0, 1.0);
       }
       position_msg_.pose.position.x = start.x +
         (setpoint_pose_local_.pose.position.x - start.x) * passed;
@@ -1429,8 +1439,12 @@ private:
       position_msg_.pose.position.z = start.z +
         (setpoint_pose_local_.pose.position.z - start.z) * passed;
       if (yaw_type_ == TOWARDS) {
-        yaw_local_ = std::atan2(position_msg_.pose.position.y - start.y,
-          position_msg_.pose.position.x - start.x);
+        // The entire speed budget may temporarily go to vertical motion.
+        // Face the requested leg even while its XY interpolant is zero.
+        const auto & aim = height_.floor_active() ? end : position_msg_.pose.position;
+        if (!height_.floor_active() || aim.y != start.y || aim.x != start.x) {
+          yaw_local_ = std::atan2(aim.y - start.y, aim.x - start.x);
+        }
       }
       tf2::Quaternion q;
       q.setRPY(0.0, 0.0, yaw_local_);
@@ -1470,7 +1484,8 @@ private:
         target.type_mask &= ~PositionTarget::IGNORE_VZ;
         target.type_mask |= PositionTarget::IGNORE_PZ;
         target.position.z = 0.;
-        target.velocity.z = wait_armed_ ? 0. : height_.floor_velocity(vertical_speed);
+        target.velocity.z = floor_vz;
+        position_msg_.pose.position.z = local_position_.pose.position.z;
         setpoint_pose_local_.pose.position.z =
           local_position_.pose.position.z + height_.floor_error();
       }
@@ -1976,7 +1991,10 @@ private:
               height_.floor_target(projection.z - height_.floor_origin());
             }
           }
-          if (navigate_command || request_type == ALTITUDE) floor_leg_z_ = height_.floor_error();
+          if (navigate_command || request_type == ALTITUDE) {
+            floor_xy_ = 0.;
+            floor_previous_ns_ = 0;
+          }
         } else {
           height_.begin();
         }
@@ -2025,6 +2043,8 @@ private:
         nav_start_.header.stamp = publish_stamp;
         if (!std::isnan(speed)) {
           nav_speed_ = speed;
+        } else if (height_.floor_active() && nav_speed_ == 0.F) {
+          nav_speed_ = default_speed_;
         }
         nav_from_sp_flag_ = true;
       } else if (next_type != NAVIGATE && next_type != NAVIGATE_GLOBAL) {
@@ -2290,7 +2310,8 @@ private:
   CommandHistory command_history_;
   HeightGuard height_;
   bool near_takeoff_{false};
-  double floor_leg_z_{};
+  double floor_xy_{};
+  int64_t floor_previous_ns_{};
   uint64_t floor_seen_{0};
   std::optional<tf2::Transform> map_anchor_;
   std::map<std::string, tf2::Transform> registered_frames_;

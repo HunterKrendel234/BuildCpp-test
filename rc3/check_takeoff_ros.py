@@ -272,6 +272,20 @@ def hold(rig):
         assert math.dist(rig.xy, (.25, 0.)) < .02 and abs(rig.row.rise-.60) <= .04, rig.row
         print("Running relative target held altitude", rig.xy, rig.row.rise, flush=True)
     assert max(r.rise for r in rig.plant.rows) <= .70
+    if not rig.udp:
+        # A long XY leg must not starve the vertical feedback loop.
+        # The previous fixed split would limit VZ to 0.0742 m/s.
+        start = len(rig.outputs)
+        result = rig.call(rig.nav, x=1., y=0., z=.15, speed=.5, yaw=0.,
+                          frame_id="navigate_target", auto_arm=False)
+        assert result.success, result.message
+        rig.advance(5000)
+        climb = [float(cmd.split()[1]) for _, _, xy, cmd, _ in rig.outputs[start:]
+                 if xy is not None and .25 < xy[0] < .45]
+        assert climb and max(climb) > .10, climb
+        assert math.dist(rig.xy, (1.25, 0.)) < .02 and abs(rig.row.rise-.75) < .04, rig.row
+        assert max(r.rise for r in rig.plant.rows) < .83
+        print("Running diagonal", rig.xy, rig.row.rise, "early VZ", max(climb), flush=True)
     if rig.udp:
         assert rig.row.rng and rig.row.z_resets > plateau[-1].z_resets
         assert any(command == "V 0.0" and mask == 0xDC7 for _, _, _, command, mask in rig.outputs)

@@ -100,8 +100,10 @@ TEST(HeightGuard, FloorRequiresConfirmationAndLatchesUnexplainedResets)
     if (variant == 4) g.local(t, t.ros, -2.);
     if (variant == 5) floor_sample(g, 2900, .22, .13, 0.);
     EXPECT_TRUE(g.faulted()) << variant;
+    EXPECT_DOUBLE_EQ(g.floor_velocity(.5), 0.);
     g.end();
     EXPECT_FALSE(g.floor_active());
+    EXPECT_DOUBLE_EQ(g.floor_velocity(.5), 0.);
     for (int i = 3000; i <= 6000; i += 100) floor_sample(g, i, .10, .01, 0.);
     EXPECT_TRUE(g.faulted());
   }
@@ -142,6 +144,25 @@ TEST(HeightGuard, StationaryReflectorCanStopAfterMotionAndStayStill)
     floor_sample(g, ms, .22, .13, 0.);
   }
   EXPECT_TRUE(g.faulted());
+}
+
+TEST(HeightGuard, VelocityReversalCanStayInOneMillimetreButCannotStallIndefinitely)
+{
+  auto g = floor_session();
+  ASSERT_TRUE(g.floor_active());
+  // A diagonal leg can have nonzero requested vertical speed while the
+  // measured vertical velocity crosses zero with no resolvable movement.
+  for (int ms = 2600; ms <= 3100; ms += 100) {
+    EXPECT_DOUBLE_EQ(g.floor_velocity(.08), .08);
+    floor_sample(g, ms, .22, .13, (ms - 3000) * .00002);
+    ASSERT_FALSE(g.faulted());
+  }
+  for (int ms = 3200; ms <= 4100 && !g.faulted(); ms += 100) {
+    g.floor_velocity(.08);
+    floor_sample(g, ms, .22, .13, 0.);
+  }
+  EXPECT_TRUE(g.faulted());
+  EXPECT_DOUBLE_EQ(g.floor_velocity(.08), 0.);
 }
 
 TEST(HeightGuard, LocalPoseWaitsForItsRealStampOnlyOnce)
