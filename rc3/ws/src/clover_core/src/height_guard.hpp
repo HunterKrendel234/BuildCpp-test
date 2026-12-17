@@ -116,9 +116,15 @@ public:
         invalidate("PX4 odometry clock discontinuity", now);
       } else if (floor_ && !fault_) {
         const bool changed = sample.reset_counter != last_.reset_counter;
+        const bool streaming = active_ && position_stream_ && offboard;
+        const bool visual = transition_.pending();
+        if (changed && !visual && !floor_->pending() && streaming && confirmed) {
+          transition_.start(now.tick, now.ros, odom_.stamp, stamp, last_, sample, observation());
+        }
         if ((changed && problem(now, false)) ||
+          (visual && (!streaming || !confirmed || !transition_.advance(last_, sample))) ||
           !floor_->advance(now.tick, stamp, last_, sample, observation(),
-            active_ && position_stream_ && offboard))
+            streaming, transition_.pending()))
         {
           invalidate("unverified floor or odometry discontinuity", now);
         } else if (changed) {
@@ -249,6 +255,7 @@ public:
   }
   double floor_origin() const { return floor_->origin(); }
   double floor_travel() const { return floor_->travel(); }
+  double floor_goal() const { return floor_->goal(); }
   double floor_error() const { return floor_->error(); }
   void floor_target(double d) { floor_->target(d); }
   double floor_velocity(double speed) { return floor_->velocity(speed); }

@@ -1,4 +1,5 @@
 """CI only. Installed range driver and simple_offboard against a host PX4 vertical plant."""
+from contextlib import ExitStack
 import math
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ sys.path.insert(0, "/src/ws/src/clover_bringup/tests")
 sys.path.insert(0, "/ci")
 from check_takeoff_plant import Plant, Sensor, distance_packet, odometry, signal_for
 
-DOMAINS = {"hold": "75", "example": "76", "show": "77", "baseline": "78"}
+DOMAINS = {"hold": "75", "example": "76", "show": "77", "baseline": "78", "wire": "79"}
 FC = "/takeoff_mock/"
 RANGE = "/rangefinder/range"
 
@@ -31,7 +32,7 @@ def isolation(case):
 
 
 class Rig:
-    def __init__(self, executor, node, sensor, plant, enabled):
+    def __init__(self, executor, node, sensor, plant, enabled, udp=None):
         from clover_msgs.msg import NavTarget
         from clover_msgs.srv import Navigate
         from geometry_msgs.msg import PoseStamped
@@ -44,6 +45,7 @@ class Rig:
 
         self.node, self.executor = node, executor
         self.sensor, self.plant, self.enabled = sensor, plant, enabled
+        self.udp = udp
         self.state = State(connected=True, armed=False, mode="STABILIZED", system_status=3)
         self.heart = node.create_publisher(State, FC + "state", 10)
         self.pose = node.create_publisher(PoseStamped, FC + "local_position/pose", 10)
@@ -58,7 +60,8 @@ class Rig:
         self.server = None
         node.create_service(SetMode, FC + "set_mode", self.mode)
         node.create_service(CommandBool, FC + "cmd/arming", self.arm)
-        node.create_subscription(PositionTarget, FC + "setpoint_raw/local", self.setpoint, 50)
+        raw = "/mavros/setpoint_raw/local" if udp else FC + "setpoint_raw/local"
+        node.create_subscription(PositionTarget, raw, self.setpoint, 50)
         node.create_subscription(NavTarget, "/simple_offboard/target", self.target, 10)
         node.create_subscription(Range, RANGE, self.primary.append, qos_profile_sensor_data)
         node.create_subscription(Range, RANGE + "/ground", self.ground.append, qos_profile_sensor_data)
@@ -95,9 +98,16 @@ class Rig:
         return response
 
     def setpoint(self, msg):
-        self.goal_xy, self.command = signal_for(msg)
+        xy, command = signal_for(msg)
+        if self.udp:
+            self.udp.ros_controls.append((xy, msg.velocity.z, msg.type_mask))
+            return
+        self.receive_command(xy, command, msg.type_mask)
+
+    def receive_command(self, xy, command, mask):
+        self.goal_xy, self.command = xy, command
         self.last_command = self.row.ms
-        self.outputs.append((self.row.ms, self.row.rise, self.goal_xy, self.command, msg.type_mask))
+        self.outputs.append((self.row.ms, self.row.rise, xy, command, mask))
 
     def target(self, msg):
         self.targets.append(msg)
@@ -116,12 +126,17 @@ class Rig:
         # agreement with the actual driver before emitting each modeled echo.
         assert self.enabled and len(self.ekf) < len(self.sensor.issued)
         row = self.sensor.issued[len(self.ekf)]
-        data = distance_packet(row, msg)
         self.ekf.append(msg)
+        if self.udp:
+            assert round(msg.range * 1000) == row.mm
+            return
+        data = distance_packet(row, msg)
         self.wire(self.node.get_clock().now().to_msg(), 132, data)
 
     def update(self):
         from geometry_msgs.msg import PoseStamped, TransformStamped
+        if self.udp:
+            self.udp.poll(self)
         old = self.xy
         for _ in range(2):
             command = "H"
@@ -134,7 +149,7 @@ class Rig:
                     self.xy = tuple(p + ratio*(g-p) for p, g in zip(self.xy, self.goal_xy))
             elif self.state.armed and self.state.mode == "AUTO.LAND":
                 command = "V -0.3"
-            row = self.plant.step(command)
+            row = self.udp.step(self, command) if self.udp else self.plant.step(command)
             if self.state.armed and self.state.mode == "AUTO.LAND" and not row.air:
                 self.state.armed, self.state.system_status = False, 3
                 self.heartbeat()
@@ -182,16 +197,19 @@ class Rig:
                   and self.pose.get_subscription_count() and self.source.get_subscription_count()
                   and driver._ground_publisher.get_subscription_count()
                   and driver._publisher.get_subscription_count()
+                  and (not self.udp or self.udp.ready(self))
                   and (not self.enabled or driver._ekf_publisher.get_subscription_count() >= 2),
-                  "Missing takeoff test endpoints", 10.)
+                  "Missing takeoff test endpoints", 15.)
         self.node.create_timer(.1, self.heartbeat)
         self.node.create_timer(.02, self.update)
-        self.advance(3200)
+        self.advance(4500 if self.udp else 3200)
         status = self.call(self.ready)
         assert self.ground and not self.primary and not self.arms and not self.modes
         assert status.success == self.enabled, (status.message, self.row)
         if self.enabled:
             assert len(self.ekf) >= 30 and abs(self.row.z-.1) <= .04, self.row
+        if self.udp:
+            assert self.row.rng and not self.row.baro and self.udp.confirmed >= 40, self.row
         print("Running ground", self.row, "ready", status.success, status.message, flush=True)
 
     def check_landing(self):
@@ -209,6 +227,8 @@ class Rig:
         assert 0 <= len(self.sensor.issued) - len(self.ekf) <= 1
         assert all(msg.range < .05 for msg in self.ground)
         assert all(msg.range >= .05 for msg in self.primary)
+        if self.udp:
+            self.udp.verify(self)
         # Inspect the first subscriber callback after each changed odometry
         # observation. These times don't represent internal PX4 scheduling.
         history = self.plant.rows
@@ -239,6 +259,15 @@ def hold(rig):
     rig.body(.5)
     rig.wait(lambda: abs(rig.row.rise-.60) <= .05 and abs(rig.row.speed) <= .05,
              "second climb did not settle", 10.)
+    if not rig.udp:
+        # A horizontal navigate_target step must retain the old *goal*,
+        # even though EKF local Z has changed relative to the floor.
+        result = rig.call(rig.nav, x=.25, y=0., z=0., speed=.5, yaw=0.,
+                          frame_id="navigate_target", auto_arm=False)
+        assert result.success, result.message
+        rig.advance(4000)
+        assert math.dist(rig.xy, (.25, 0.)) < .02 and abs(rig.row.rise-.60) <= .04, rig.row
+        print("Running relative target held altitude", rig.xy, rig.row.rise, flush=True)
     assert max(r.rise for r in rig.plant.rows) <= .70
     assert rig.call(rig.land).success
 
@@ -265,7 +294,7 @@ def example(rig):
         stop_component(proc)
 
 
-def main(case):
+def main(case, resources):
     isolation(case)
     import rclpy
     from ament_index_python.packages import get_package_prefix
@@ -287,11 +316,16 @@ def main(case):
     node = rclpy.create_node("takeoff_mock_fixture")
     executor.add_node(driver)
     executor.add_node(node)
-    plant = Plant()
-    rig = Rig(executor, node, Sensor(driver), plant, enabled)
+    udp, remaps = None, []
+    if case == "wire":
+        from check_takeoff_wire import RAW_TOPIC, Wire
+        udp = Wire(resources)
+        remaps = ["-r", FC + "setpoint_raw/local:=" + RAW_TOPIC]
+    plant = Plant(external=udp is not None)
+    rig = Rig(executor, node, Sensor(driver), plant, enabled, udp)
     exe = Path(get_package_prefix("clover_core")) / "lib/clover_core/simple_offboard"
     rig.server = subprocess.Popen([str(exe), "--ros-args", "-p", "mavros:=takeoff_mock",
-                                   "-p", "terrain_frame_mode:=range", "-p", flag], start_new_session=True)
+                                   "-p", "terrain_frame_mode:=range", "-p", flag, *remaps], start_new_session=True)
     try:
         rig.prepare()
         if case == "baseline":
@@ -305,7 +339,7 @@ def main(case):
                 from check_takeoff_show import play
                 play(rig)
             else:
-                {"hold": hold, "example": example}[case](rig)
+                {"hold": hold, "wire": hold, "example": example}[case](rig)
             rig.check_landing()
         print("Running takeoff regression passed", case, flush=True)
     finally:
@@ -318,4 +352,5 @@ def main(case):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    with ExitStack() as cleanup:
+        main(sys.argv[1], cleanup)

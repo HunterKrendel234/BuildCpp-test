@@ -54,6 +54,9 @@ class Plant {
   double h{},v{},a{};
   int first, floor, ms{100}, mm{};
   bool selected{}, due{}, air{}, experimental{};
+  bool external{}, queued{};
+  int wire_cm{-1};
+  float lo{},hi{};
   Fault fault{};
   int last_packet{};
   float reading{};
@@ -82,8 +85,9 @@ class Plant {
 
 public:
   Guard guard;
-  explicit Plant(int first_ms,int floor_mm,bool enable=false,Fault stimulus=Fault::None):
-      first(first_ms),floor(floor_mm),experimental(enable),fault(stimulus) {
+  explicit Plant(int first_ms,int floor_mm,bool enable=false,Fault stimulus=Fault::None,
+                 bool wait_for_wire=false):
+      first(first_ms),floor(floor_mm),experimental(enable),external(wait_for_wire),fault(stimulus) {
     if (first<200 || first>21900 || first%100 || floor<1 || floor>4000)
       throw std::invalid_argument("invalid start or floor");
     auto params=ekf->getParamHandle();
@@ -99,7 +103,8 @@ public:
     params->baro_noise=3.5f;
     ekf->init(0);
     sim.runMicroseconds(100000);
-    sim._rng.setRateHz(10);
+    // At most one packet per external step. Silence between packets.
+    sim._rng.setRateHz(external ? 100 : 10);
     sim.stopRangeFinder();
     // PX4 v1.13.3 ROMFS/px4fmu_common/init.d/airframes/4500_clover4
     // and mc_pos_control defaults. No parameter I/O or motor model.
@@ -117,6 +122,16 @@ public:
 
   Guard::Time now() const {
     return {Guard::Clock::time_point{}+std::chrono::milliseconds(ms),int64_t(ms)*1000000};
+  }
+
+  bool receive(int lower,int upper,int cm) {
+    if (!external || queued || lower<0 || upper<=lower || upper>65535 || cm<0 || cm>65535)
+      return false;
+    lo=float(lower)*1e-2f;
+    hi=float(upper)*1e-2f;
+    wire_cm=cm;
+    queued=true;
+    return true;
   }
 
   void step(Input in) {
@@ -137,8 +152,21 @@ public:
     sim.stopRangeFinder();
     if (due) {
       if (!frozen) mm=floor+int(std::lround(1000*h));
-      last_packet=ms;
       reading=float(mm/1000.);
+    }
+    if (external && queued) {
+      // Input is the centimetre payload from an isolated MAVROS loopback.
+      // The sensor's local millimetres never enter this EKF on their own.
+      if (selected) {
+        sim._rng.setLimits(lo,hi);
+        sim._rng.setData(float(wire_cm)*1e-2f,-1);
+        sim.startRangeFinder();
+      }
+      selected=true;
+      last_packet=ms;
+      queued=false;
+    } else if (!external && due) {
+      last_packet=ms;
       // Isolated proposal only: valid ST status 0 below the stated 5 cm
       // minimum remains below that minimum on the wire. Unknown quality.
       if (selected && mm<=4000) {
@@ -151,7 +179,7 @@ public:
     sim.runMicroseconds(10000);
     if (sim.getTime()!=uint64_t(ms)*1000) throw std::runtime_error("simulation clock");
     const auto time=now();
-    if (due && mm<=4000) {
+    if (!external && due && mm<=4000) {
       if (mm<50 && !experimental) guard.invalidate("near-only rangefinder sample",time);
       else guard.range(time,time.ros,reading);
       auto reply=clover_core::decode_px4_range(ReturnRange(ms,reading),1,1,experimental);
@@ -178,6 +206,8 @@ public:
   bool using_baro() const { return ekf->control_status_flags().baro_hgt; }
   void emit() const {
     const auto flags=ekf->control_status_flags();
+    const int cm=external ? wire_cm : int(ReturnRange::mavros(reading));
+    const int echo=cm<0 ? -1 : int(ReturnRange::transmit(float(cm)*1e-2f));
     // ms z_up vz_up var_z aggregate_reset h_true vz_true sampled_mm baro rng
     // reset_z reset_vz air sample_due ST_status ST_count MAVROS_cm PX4_cm
     std::cout << std::setprecision(10)
@@ -185,8 +215,7 @@ public:
       << ' ' << h << ' ' << v << ' ' << mm << ' ' << int(flags.baro_hgt)
       << ' ' << int(flags.rng_hgt) << ' ' << unsigned(ekf->get_posD_reset_count())
       << ' ' << unsigned(ekf->get_velD_reset_count()) << ' ' << air << ' ' << due
-      << " 0 1 " << ReturnRange::mavros(reading) << ' '
-      << ReturnRange::transmit(ReturnRange::rx(reading)) << std::endl;
+      << " 0 1 " << cm << ' ' << echo << std::endl;
   }
 };
 
@@ -300,8 +329,8 @@ int guarded(int first,int floor,bool pause,Fault fault) {
   return 0;
 }
 
-int interactive(int first,int floor) {
-  Plant p(first,floor);
+int interactive(int first,int floor,bool external=false) {
+  Plant p(first,floor,false,Fault::None,external);
   p.emit();
   std::string line;
   while (std::getline(std::cin,line)) {
@@ -309,6 +338,11 @@ int interactive(int first,int floor) {
     std::string cmd,extra;
     if (!(parser>>cmd)) return 2;
     if (cmd=="Q") return 0;
+    if (cmd=="R") {
+      int low,high,cm;
+      if (!(parser>>low>>high>>cm) || parser>>extra || !p.receive(low,high,cm)) return 2;
+      continue;
+    }
     Input in;
     if (cmd=="P" || cmd=="PV") {
       if (!(parser>>in.z) || !std::isfinite(in.z)) return 2;
@@ -329,12 +363,13 @@ int main(int argc,char **argv) {
     const int first=argc>2 ? std::stoi(argv[2]) : 3000;
     const int floor=argc>3 ? std::stoi(argv[3]) : 10;
     if (argc>1 && std::string(argv[1])=="--interactive") return interactive(first,floor);
+    if (argc>1 && std::string(argv[1])=="--external") return interactive(first,floor,true);
     if (argc>1 && std::string(argv[1])=="--baseline") return baseline(first,floor);
     if (argc>1 && std::string(argv[1])=="--rise") return guarded(first,floor,false,Fault::None);
     if (argc>1 && std::string(argv[1])=="--pause") return guarded(first,floor,true,Fault::None);
     if (argc>1 && std::string(argv[1])=="--drop") return guarded(first,floor,false,Fault::Drop);
     if (argc>1 && std::string(argv[1])=="--freeze") return guarded(first,floor,false,Fault::Freeze);
-    std::cerr << "plant --baseline|--interactive|--rise|--pause|--drop|--freeze [first_ms] [floor_mm]\n";
+    std::cerr << "plant --baseline|--interactive|--external|--rise|--pause|--drop|--freeze [first_ms] [floor_mm]\n";
     return 2;
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

@@ -42,6 +42,7 @@ public:
   explicit FloorControl(double origin) : origin_(origin) {}
   double origin() const { return origin_; }
   double travel() const { return travel_; }
+  double goal() const { return goal_; }
   void target(double d) { goal_ = d; }
   double error() const { return goal_ - travel_; }
   bool pending() const { return trial_.has_value(); }
@@ -56,20 +57,35 @@ public:
   }
 
   bool advance(Clock::time_point tick, int64_t stamp, const Px4Odometry & a,
-    const Px4Odometry & b, const Observation & obs, bool authorized)
+    const Px4Odometry & b, const Observation & obs, bool authorized, bool visual)
   {
     if (!level(b) || std::abs(b.vz) > max_speed) return false;
     const double dt = (b.time_usec - a.time_usec) * 1e-6;
     const double step = (a.vz + b.vz) * .5 * dt;
     const double residual = b.z - a.z - step;
-    const uint8_t change = static_cast<uint8_t>(b.reset_counter - a.reset_counter);
+    const uint8_t change = visual ? 0 : static_cast<uint8_t>(b.reset_counter - a.reset_counter);
+    if (visual) command_ = 0.;
     if (change || trial_) {
       command_ = 0.;
       // The timeout can reset Vz, then Z and Vz in consecutive EKF ticks.
       // Do not infer the affected axis. Validate every axis and the total
       // innovation over the trial, with no position output until confirmed.
       if (!authorized || !reference_ || change > 3 || !level(a)) return false;
-      if (!trial_) trial_ = Trial{tick, stamp, b.time_usec, obs.echo_ms};
+      if (!trial_) {
+        // Only allow the low-altitude timeout and its recovery. The
+        // variance pattern is a veto, never an estimator mode flag.
+        // Elsewhere keep the existing, separately verified EV path.
+        if (!(a.variance > noise * noise)) return false;
+        if (b.variance > noise * noise) {
+          if (timeout_seen_ || obs.range > clearance + noise ||
+            std::abs(a.vz) > noise || std::abs(b.vz) > noise) return false;
+          timeout_seen_ = true;
+        } else {
+          if (!timeout_seen_ || recovered_ || change != 1) return false;
+          recovered_ = true;
+        }
+        trial_ = Trial{tick, stamp, b.time_usec, obs.echo_ms};
+      }
       auto & t = *trial_;
       t.count += change;
       t.dx += b.x - a.x - dt * (a.vx + b.vx) * .5;
@@ -138,16 +154,31 @@ public:
       // sustained demand must not feed velocity indefinitely. Integrate
       // the actual requested VZ between independent observations.
       if (range_stamp_) {
-        demand_ += command_ * ((obs.range_stamp - range_stamp_) * 1e-9);
+        const double period = (obs.range_stamp - range_stamp_) * 1e-9;
+        demand_ += command_ * period;
         if (std::abs(obs.range - progress_) > range_error) {
           progress_ = obs.range;
           demand_ = 0.;
         }
         if (std::abs(demand_) > noise) return false;
+        // A ready edge alone cannot detect a frozen result register. A
+        // repeated value at rest is normal. Require a change within the
+        // freshness budget when velocity predicts movement exceeding
+        // the resolution of both ST readings, or sustained commanded
+        // motion exceeds the indoor accuracy. A small correction near
+        // hover can coexist with a stationary reflector.
+        if (obs.range != previous_ ||
+          (std::abs(error()) <= .001 && std::abs(o.vz) * period <= .001))
+          moving_since_ = 0;
+        if (!moving_since_ && (std::abs(o.vz) * period > 2 * .001 ||
+          std::abs(command_) * (max_age * 1e-9) > range_error))
+          moving_since_ = obs.range_stamp;
+        if (moving_since_ && obs.range_stamp - moving_since_ >= max_age) return false;
       } else {
         progress_ = obs.range;
       }
       travel_ = projected - *reference_;
+      previous_ = obs.range;
       range_stamp_ = obs.range_stamp;
     }
     if (trial_ && trial_->next >= 2 && obs.pose_stamp > trial_->after &&
@@ -168,11 +199,12 @@ private:
     double dx{}, dy{}, dz{}, yaw{};
   };
   std::optional<Trial> trial_;
+  bool timeout_seen_{false}, recovered_{false};
   std::optional<double> reference_;
   uint64_t start_us_{0};
-  int64_t range_stamp_{0};
+  int64_t range_stamp_{0}, moving_since_{0};
   double origin_, integrated_{}, travel_{}, goal_{};
-  double progress_{}, demand_{};
+  double progress_{}, demand_{}, previous_{};
   double command_{};
 };
 }  // namespace clover_core

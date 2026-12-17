@@ -1326,6 +1326,7 @@ private:
       if (setpoint_type_ == NAVIGATE || setpoint_type_ == NAVIGATE_GLOBAL) {
         nav_start_ = local_position_;
         nav_start_.header.stamp = stamp;
+        if (height_.floor_active()) floor_leg_z_ = height_.floor_error();
       }
       RCLCPP_INFO(get_logger(), "Revalidated visual alignment and local height");
     }
@@ -1401,9 +1402,12 @@ private:
       setpoint_stream_started_ = SteadyClock::now();
     }
 
+    double vertical_speed = default_speed_;
     if (setpoint_type_ == NAVIGATE || setpoint_type_ == NAVIGATE_GLOBAL) {
       const auto start = nav_start_.pose.position;
-      const double route_distance = distance(start, setpoint_pose_local_.pose.position);
+      const auto & end = setpoint_pose_local_.pose.position;
+      const double route_distance = height_.floor_active() ?
+        std::hypot(end.x - start.x, end.y - start.y, floor_leg_z_) : distance(start, end);
       const double route_time = route_distance / nav_speed_;
       double passed = route_time == 0.0 ? 1.0 :
         std::clamp((stamp - rclcpp::Time(nav_start_.header.stamp,
@@ -1411,6 +1415,10 @@ private:
       if (wait_armed_) {
         nav_start_.header.stamp = stamp;
         passed = 0.0;
+      }
+      vertical_speed = nav_speed_;
+      if (height_.floor_active() && passed < 1.0 && route_distance > 0. && floor_leg_z_ != 0.) {
+        vertical_speed *= std::abs(floor_leg_z_) / route_distance;
       }
       position_msg_.pose.position.x = start.x +
         (setpoint_pose_local_.pose.position.x - start.x) * passed;
@@ -1460,8 +1468,7 @@ private:
         target.type_mask &= ~PositionTarget::IGNORE_VZ;
         target.type_mask |= PositionTarget::IGNORE_PZ;
         target.position.z = 0.;
-        target.velocity.z = wait_armed_ ? 0. : height_.floor_velocity(
-          setpoint_type_ == POSITION ? default_speed_ : nav_speed_);
+        target.velocity.z = wait_armed_ ? 0. : height_.floor_velocity(vertical_speed);
         setpoint_pose_local_.pose.position.z =
           local_position_.pose.position.z + height_.floor_error();
       }
@@ -1951,19 +1958,33 @@ private:
             throw std::runtime_error("Near-floor start requires a disarmed position command");
           }
           const bool starting = !height_.floor_active();
+          if (starting && frame_id == target_frame_) {
+            throw std::runtime_error("No previous floor target");
+          }
           if (starting) height_.begin_floor();
           if (!height_.floor_active()) throw std::runtime_error("Unconfirmed floor reference");
           if (std::isfinite(z)) {
             // body is a relative command. Map coordinates refer to the
             // local origin at ground admission, including partial updates.
-            height_.floor_target(frame_id == body_frame_ ?
-              height_.floor_travel() + z : projection.z - height_.floor_origin());
+            if (frame_id == body_frame_) {
+              height_.floor_target(height_.floor_travel() + z);
+            } else if (frame_id == target_frame_) {
+              height_.floor_target(height_.floor_goal() + z);
+            } else {
+              height_.floor_target(projection.z - height_.floor_origin());
+            }
           }
+          if (navigate_command || request_type == ALTITUDE) floor_leg_z_ = height_.floor_error();
         } else {
           height_.begin();
         }
       }
       const auto publish_stamp = now();
+      if (height_.floor_active() && request_type == ALTITUDE &&
+        (next_type == NAVIGATE || next_type == NAVIGATE_GLOBAL)) {
+        nav_start_ = local;
+        nav_start_.header.stamp = publish_stamp;
+      }
       // Preserve the projection of each accepted component across timer ticks
       // and partial commands. Several small map shifts must not accumulate.
       accepted_projection_ = projection;
@@ -2266,6 +2287,7 @@ private:
   CommandHistory command_history_;
   HeightGuard height_;
   bool near_takeoff_{false};
+  double floor_leg_z_{};
   std::optional<tf2::Transform> map_anchor_;
   std::map<std::string, tf2::Transform> registered_frames_;
   geometry_msgs::msg::Point accepted_projection_;

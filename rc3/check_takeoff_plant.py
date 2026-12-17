@@ -41,14 +41,17 @@ class Row(NamedTuple):
 
 class Plant:
     """The host PX4 EKF and PositionControl advance by exactly 10 ms per line."""
-    def __init__(self):
-        self.proc = subprocess.Popen(["/bench-bin/plant", "--interactive", "3000", "10"],
+    def __init__(self, external=False):
+        protocol = "--external" if external else "--interactive"
+        self.proc = subprocess.Popen(["/bench-bin/plant", protocol, "3000", "10"],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      text=True, bufsize=1, start_new_session=True)
         try:
             self.rows = [self.read()]
             first = self.rows[0]
             assert first.ms == 22000 and first.mm == 10 and first.rise == 0, first
+            if external:
+                assert first.wire == first.echo == -1 and not first.rng, first
         except BaseException:
             self.close()
             raise

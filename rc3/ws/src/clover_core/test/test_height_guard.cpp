@@ -41,6 +41,109 @@ G ready()
   return g;
 }
 
+void floor_sample(G & g, int ms, double z, double r, double vz, uint8_t count = 0,
+  double variance = .0025, double xy = .008)
+{
+  auto t = time_at(ms);
+  const auto boot = static_cast<uint32_t>(10000 + ms);
+  g.local(t, t.ros, z);
+  g.range(t, t.ros, r);
+  g.echo(t, t.ros, {boot, r < .05 ? 0. : r});
+  g.odometry(t, t.ros, {uint64_t(boot) * 1000, z, vz, count, variance,
+    .25, .50, 0, 0, 0, 0, 1, xy, xy}, true, true);
+}
+
+G floor_session()
+{
+  G g;
+  g.near_takeoff(true);
+  for (int i = 0; i <= 2000; i += 100) floor_sample(g, i, .10, .01, 0.);
+  EXPECT_EQ(g.problem(time_at(2000), true), nullptr);
+  g.begin_floor();
+  g.position_stream(true);
+  g.floor_target(.6);
+  floor_sample(g, 2100, .11, .02, .2);
+  floor_sample(g, 2200, .14, .05, .4);
+  floor_sample(g, 2300, .18, .09, .4);
+  floor_sample(g, 2400, .21, .12, .2);
+  floor_sample(g, 2500, .22, .13, 0.);
+  EXPECT_FALSE(g.faulted());
+  return g;
+}
+
+TEST(HeightGuard, NearStartNeedsFreshQualifiedGroundAndReceipt)
+{
+  for (int variant = 0; variant < 6; ++variant) {
+    G g;
+    g.near_takeoff(variant != 0);
+    for (int i = 0; i <= 2100; i += 100) {
+      floor_sample(g, i, variant == 1 ? -.62 : .10, variant == 2 ? 0. : .01,
+        variant == 3 ? .5 : 0., 0, variant == 4 ? .02 : .0025);
+    }
+    if (variant == 5) g.echo(time_at(2110), time_at(2110).ros, {12110, .30});
+    EXPECT_NE(g.problem(time_at(2110), true), nullptr);
+  }
+}
+
+TEST(HeightGuard, FloorRequiresConfirmationAndLatchesUnexplainedResets)
+{
+  for (int variant = 0; variant < 6; ++variant) {
+    auto g = floor_session();
+    ASSERT_TRUE(g.floor_active());
+    EXPECT_NEAR(g.floor_error(), .48, .001);
+    EXPECT_DOUBLE_EQ(g.floor_velocity(.5), .5);
+    const auto t = time_at(2600);
+    if (variant == 0) floor_sample(g, 2600, .22, .13, 0., 1);
+    if (variant == 1) floor_sample(g, 2600, .22, .13, 0., 2);
+    if (variant == 2) g.range(t, t.ros, .01);
+    if (variant == 3) g.echo(t, t.ros, {12600, .8});
+    if (variant == 4) g.local(t, t.ros, -2.);
+    if (variant == 5) floor_sample(g, 2900, .22, .13, 0.);
+    EXPECT_TRUE(g.faulted()) << variant;
+    g.end();
+    EXPECT_FALSE(g.floor_active());
+    for (int i = 3000; i <= 6000; i += 100) floor_sample(g, i, .10, .01, 0.);
+    EXPECT_TRUE(g.faulted());
+  }
+}
+
+TEST(HeightGuard, FloorRetainsVerifiedVisionWhileClimbing)
+{
+  auto g = floor_session();
+  const auto before = time_at(2500);
+  g.solution(before, before.ros, {12500000, 0x16f});
+  const auto error = g.floor_error();
+  for (int ms = 2550; ms <= 2700; ms += 50) {
+    auto t = time_at(ms);
+    g.vision(t, {t.ros, .25, .50, .22, 0.});
+    floor_sample(g, ms, .22, .13, 0., 2, .0025, .005);
+    if (ms == 2550) ASSERT_TRUE(g.verifying());
+    if (ms == 2600) g.solution(t, t.ros, {12600000, 0x37f});
+  }
+  EXPECT_EQ(g.alignments(), 1u);
+  EXPECT_FALSE(g.verifying());
+  EXPECT_FALSE(g.faulted());
+  EXPECT_DOUBLE_EQ(g.floor_error(), error);
+}
+
+TEST(HeightGuard, StationaryReflectorCanStopAfterMotionAndStayStill)
+{
+  auto g = floor_session();
+  ASSERT_TRUE(g.floor_active());
+  g.floor_target(g.floor_travel());
+  for (int ms = 2600; ms <= 32600; ms += 100) {
+    EXPECT_NEAR(g.floor_velocity(.5), 0., 1e-6);
+    floor_sample(g, ms, .22, .13, 0.);
+    ASSERT_FALSE(g.faulted()) << ms;
+  }
+  g.floor_target(.6);
+  for (int ms = 32700; ms <= 33200 && !g.faulted(); ms += 100) {
+    g.floor_velocity(.5);
+    floor_sample(g, ms, .22, .13, 0.);
+  }
+  EXPECT_TRUE(g.faulted());
+}
+
 TEST(HeightGuard, LocalPoseWaitsForItsRealStampOnlyOnce)
 {
   for (const int64_t delta : {-1, 0, 1, 900000, 1000000, 1000001, 100000000}) {
