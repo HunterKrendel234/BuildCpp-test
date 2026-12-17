@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -eo pipefail
+test "$(uname -m)" = aarch64
+test "$(dpkg --print-architecture)" = arm64
+test "$(ls /sys/class/net)" = lo
+test ! -e install
+export PYTHONDONTWRITEBYTECODE=1 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+export MAKEFLAGS=-j2 CMAKE_BUILD_PARALLEL_LEVEL=2
+source /opt/ros/jazzy/setup.bash
+colcon build --executor sequential --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+source install/setup.bash
+export CYCLONEDDS_URI="file://$PWD/install/clover_bringup/share/clover_bringup/config/cyclonedds.xml"
+test -f "${CYCLONEDDS_URI#file://}"
+export ROS_DOMAIN_ID=57
+failed=0
+stage() {
+  echo "Running $*"
+  "$@" || { echo "FAILED $*"; failed=1; }
+}
+stage colcon test --return-code-on-test-failure --executor sequential
+stage colcon test-result --verbose
+for package in clover_bringup clover_peripherals clover_compat clover_show; do
+  stage python3 -B -m unittest discover -s "src/$package/tests"
+done
+stage python3 -B /ci/check_legacy_flight.py
+tests=src/clover_bringup/tests
+ROS_DOMAIN_ID=61 stage python3 -B "$tests/check_height.py" --stock
+if test -f src/clover_core/src/height_guard.hpp; then
+  ROS_DOMAIN_ID=62 stage python3 -B "$tests/check_height.py"
+fi
+ROS_DOMAIN_ID=63 stage python3 -B "$tests/check_offboard.py"
+ROS_DOMAIN_ID=64 stage python3 -B "$tests/check_graph.py"
+ROS_DOMAIN_ID=65 stage python3 -B "$tests/check_graph.py" --pose-cov
+ROS_DOMAIN_ID=66 stage python3 -B "$tests/check_graph.py" --mavros
+exit "$failed"
