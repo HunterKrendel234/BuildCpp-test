@@ -11,6 +11,7 @@ def generate_launch_description():
     return LaunchDescription([
         IncludeLaunchDescription(
             AnyLaunchDescriptionSource(str(launch)),
-            launch_arguments={"profile": "pixracer_ekf2_vl53l1x"}.items(),
+            # clover-led.service already owns the LED controller in CloverOS.
+            launch_arguments={"profile": "pixracer_ekf2_vl53l1x", "led_mode": "external"}.items(),
         ),
     ])

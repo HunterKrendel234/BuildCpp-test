@@ -3,8 +3,8 @@
 # После изменения параметров перезапустите стек: sudo systemctl restart clover
 # ==============================================================================
 
-# Only pixracer_test.launch.py selects this profile by default.
-# The production service ignores it. Set false here to use the standard path in tests.
+# Только для pixracer_test.launch.py с Pixracer по USB и EKF2.
+# false возвращает обычную обработку высоты. Служба clover по умолчанию этот профиль не использует.
 test_profiles:
   pixracer_ekf2_vl53l1x:
     near_takeoff: true
@@ -149,7 +149,7 @@ rangefinder:
   timing_budget_ms: 100
   min_signal: 0.4  # MCPS
   pass_statuses: [0, 6, 11]
-  min_range: 0.0  # Primary channel. The separate /ekf channel always advertises at least 5 cm.
+  min_range: 0.0  # Основной канал. На отдельном канале /ekf нижняя граница остаётся 5 см.
   max_range: 4.0
   field_of_view: 0.471239
 

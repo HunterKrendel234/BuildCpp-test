@@ -53,6 +53,8 @@ def _range_settings(config: dict, profile: str):
                 or 0 not in driver.get("pass_statuses", [0, 6, 11])):
             raise ValueError("Rangefinder settings disagree with the near_takeoff height checks")
         mavros = config.get("mavros") or {}
+        if offboard.get("mavros", "mavros") != "mavros":
+            raise ValueError("near_takeoff requires the shared MAVROS namespace")
         if any(str(mavros.get(key, 1)) != "1" for key in ("tgt_system", "tgt_component")):
             raise ValueError("near_takeoff expects MAVLink system and component 1")
     driver["near_takeoff"] = offboard["near_takeoff"] = near
@@ -189,7 +191,11 @@ def _launch_camera(context, *args, **kwargs):
 
     driver, offboard, mavros_range = _range_settings(config, LaunchConfiguration("profile").perform(context))
     if features.get("mavros", True):
-        mavros_config = config.get("mavros", {}) or {}
+        mavros_config = dict(config.get("mavros") or {})
+        # A missing USB Pixracer must not silently select the UART in a test.
+        # An explicit FCU URL retains the standard launch precedence.
+        if driver["near_takeoff"] and str(mavros_config.get("fcu_conn", "auto")).strip().lower() == "auto":
+            mavros_config["fcu_conn"] = "usb"
         config_dir = Path(get_package_share_directory("clover_bringup")) / "config"
         mavros_launch = Path(get_package_share_directory("mavros")) / "launch" / "node.launch"
         config_file = _mavros_config_for_range_topic(config_dir / "mavros_px4.yaml", mavros_range, actions)

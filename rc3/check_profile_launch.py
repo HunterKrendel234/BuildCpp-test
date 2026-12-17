@@ -101,6 +101,8 @@ def check(node, launched, entry):
     assert links[topic]["covariance"] == 1
     assert links["/mavros/distance_sensor/rangefinder"]["id"] == 0
     assert node.count_publishers(BASE + "/ekf") == int(enabled)
+    if enabled:
+        assert "led_node" not in node.get_node_names(), "the test profile must leave LEDs to clover-led"
     for name in (BASE, BASE + "/ekf", BASE + "/ground"):
         consumers = [i.node_name for i in node.get_subscriptions_info_by_topic(name)]
         assert consumers.count("distance_sensor") == int(name == topic), (name, consumers)

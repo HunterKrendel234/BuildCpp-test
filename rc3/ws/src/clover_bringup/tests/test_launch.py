@@ -50,12 +50,13 @@ class LaunchTests(unittest.TestCase):
             entry = runpy.run_path(str(BRINGUP / "launch/pixracer_test.launch.py"))
             include, = entry["generate_launch_description"]().args[0]
             self.assertEqual(Path(include.args[0].args[0]), BRINGUP / "launch/clover.launch.py")
-            self.test_profile = dict(include.launch_arguments)["profile"]
+            self.test_args = dict(include.launch_arguments)
+            self.test_profile = self.test_args["profile"]
 
     def profile_actions(self, profile=None, config=None):
         context = dict(self.defaults)
         if profile:
-            context["profile"] = profile
+            context.update(self.test_args, profile=profile)
         if config is not None:
             temp = TemporaryDirectory()
             self.addCleanup(temp.cleanup)
@@ -101,6 +102,18 @@ class LaunchTests(unittest.TestCase):
         del config["test_profiles"]
         self.check_route(self.profile_actions(self.test_profile, config), False, "/custom/range")
 
+    def test_pixracer_preserves_led_service_and_has_no_automatic_uart_fallback(self):
+        context = dict(self.defaults, **self.test_args)
+        self.assertEqual(context["led_mode"], "external")
+        with patch.object(Path, "exists", return_value=False):
+            actions = self.launch(context)
+        self.assertFalse(any(getattr(a, "name", "") == "led_node" for a in actions))
+        mavros, = [dict(a.launch_arguments) for a in actions if hasattr(a, "launch_arguments")]
+        path = Path(mavros["config_yaml"])
+        self.assertNotEqual(path, BRINGUP / "config/mavros_px4.yaml")
+        self.addCleanup(path.unlink, missing_ok=True)
+        self.assertEqual(mavros["fcu_url"], "serial:///dev/ttyACM0:921600")
+
     def test_inconsistent_near_takeoff_configuration_fails_before_launch(self):
         for section, key, value in (
             ("simple_offboard", "near_takeoff", True), ("rangefinder", "near_takeoff", False),
@@ -109,6 +122,7 @@ class LaunchTests(unittest.TestCase):
             ("rangefinder", "max_range", 3.), ("rangefinder", "min_range", .1),
             ("rangefinder", "pass_statuses", [3]), ("rangefinder", "topic", "/bad/"),
             ("mavros", "tgt_system", "2"), ("mavros", "tgt_component", "2"),
+            ("simple_offboard", "mavros", "other"),
         ):
             config = yaml.safe_load(Path(self.defaults["config_file"]).read_text(encoding="utf-8"))
             config[section][key] = value
